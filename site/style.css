@@ -67,6 +67,21 @@ h2 { font-size: 19px; margin: 44px 0 12px; }
 h3 { font-size: 16px; margin: 30px 0 8px; }
 h2 .anchor, h3 .anchor { color: var(--border); text-decoration: none; margin-left: 6px; }
 .lede { font-size: 17px; max-width: 760px; }
+.intro-video {
+  display: block;
+  width: min(100%, 760px);
+  height: auto;
+  aspect-ratio: 16 / 9;
+  border: 0;
+  margin: 0 0 18px;
+}
+.pareto-box { background: var(--surface); border: 1px solid var(--border); border-radius: 6px; padding: 14px 16px; margin: 18px 0 26px; }
+.pareto-tabs { display: flex; flex-wrap: wrap; gap: 8px; margin-bottom: 10px; }
+.pareto-btn { font-family: var(--mono); font-size: 12px; padding: 4px 10px; border: 1px solid var(--border); background: transparent; color: inherit; border-radius: 4px; cursor: pointer; }
+.pareto-btn.active { background: var(--accent); color: #fff; border-color: var(--accent); }
+.pill { display: inline-block; font-family: var(--mono); font-size: 11px; padding: 1px 6px; border-radius: 3px; background: var(--surface); border: 1px solid var(--border); }
+.pill.ok { border-color: #2e8b57; color: #2e8b57; }
+.pill.warn { border-color: #c87d1a; color: #c87d1a; }
 .muted { color: var(--muted); }
 .small { font-size: 13px; }
 .byline { color: var(--muted); font-size: 13px; margin: -8px 0 28px; }

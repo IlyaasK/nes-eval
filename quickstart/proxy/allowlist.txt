@@ -1,0 +1,11 @@
+^api\.anthropic\.com$
+^statsig\.anthropic\.com$
+^api\.openai\.com$
+^chatgpt\.com$
+^generativelanguage\.googleapis\.com$
+^oauth2\.googleapis\.com$
+^openrouter\.ai$
+^integrate\.api\.nvidia\.com$
+^api\.deepseek\.com$
+^api\.river\.ai$
+^api\.cerebras\.ai$

@@ -4,3 +4,7 @@
 # Local reference material, not part of NES Eval
 /gba-eval/
 /gba-eval-blog/
+
+__pycache__/
+*.pyc
+candidates/neg-controls/

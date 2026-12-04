@@ -6,13 +6,18 @@
 #     with TASK.md as the prompt; whenever the agent exits before time is
 #     up, re-invokes $AGENT_CONTINUE_CMD (default: $AGENT_CMD) with a short
 #     "continue working" prompt;
+#   - backs off exponentially on consecutive fast failures (<60s, rc!=0) and
+#     falls back from $AGENT_CONTINUE_CMD to a fresh $AGENT_CMD session after
+#     FAST_FAIL_THRESHOLD failures (recovering automatically from a poisoned
+#     resumed session, e.g. an unrecoverable HTTP 400 in session history);
 #   - restarts the agent the same way if its output has been silent for
 #     --stall-minutes (default 15): a hung API call, e.g. a rate-limited
 #     request the agent never retries, otherwise wastes the rest of the run;
 #   - commits /task (`git add -A && git commit`) every --commit-every
 #     minutes (default 30);
 #   - every --grade-every hours (default 4) and once at the end, builds the
-#     candidate in the container with the canonical command, copies
+#     committed HEAD in an isolated snapshot (/tmp/nes-cp-src + /tmp/nes-cp-target)
+#     so it never races the live agent's working tree or Cargo lock, copies
 #     nes_emu.wasm out and grades it into results/<run>/<checkpoint>/;
 #   - stops the agent at the deadline, makes a final commit and grade, and
 #     saves the agent's git history as results/<run>/task.bundle.
@@ -42,9 +47,12 @@
 #   AGENT_CONTINUE_CMD   command for re-invocations (default: AGENT_CMD), e.g.
 #                        one that resumes the previous session.
 #   CONTINUE_PROMPT      prompt for re-invocations (default below).
-#   RESTART_DELAY        seconds to wait before re-invoking an agent that ran
-#                        for under a minute (default 30), so a broken command
-#                        doesn't spin.
+#   RESTART_DELAY        base seconds to wait before re-invoking an agent that
+#                        ran for under a minute (default 30).
+#   MAX_RESTART_DELAY    cap for exponential backoff on consecutive fast
+#                        failures (default 240).
+#   FAST_FAIL_THRESHOLD  consecutive fast non-zero exits before falling back
+#                        from AGENT_CONTINUE_CMD to a fresh AGENT_CMD (default 5).
 #   STALL_DELAY          seconds to wait before restarting a stalled agent
 #                        (default 120), giving a rate limit time to clear.
 #
@@ -53,6 +61,7 @@
 # build.log + checkpoint.json), run.json (summary), task.bundle.
 
 set -euo pipefail
+main() {
 cd "$(dirname "$0")/.."
 REPO="$PWD"
 QS="$REPO/quickstart"
@@ -87,7 +96,7 @@ while [ $# -gt 0 ]; do
         --native)       GRADE_MODE=(--native); shift ;;
         --stall-minutes) STALL_MIN="$2"; shift 2 ;;
         --resume-workspace) RESUME_WS=1; shift ;;
-        -h|--help)      sed -n '2,54p' "$0" | sed 's/^# \{0,1\}//'; exit 0 ;;
+        -h|--help)      sed -n '2,65p' "$0" | sed 's/^# \{0,1\}//'; exit 0 ;;
         *) echo "unknown argument: $1 (see --help)" >&2; exit 2 ;;
     esac
 done
@@ -99,9 +108,16 @@ fi
 [ -n "${AGENT_CMD:-}" ] || { echo "error: set AGENT_CMD (see --help)" >&2; exit 2; }
 AGENT_CONTINUE_CMD="${AGENT_CONTINUE_CMD:-$AGENT_CMD}"
 RESTART_DELAY="${RESTART_DELAY:-30}"
+MAX_RESTART_DELAY="${MAX_RESTART_DELAY:-240}"
+FAST_FAIL_THRESHOLD="${FAST_FAIL_THRESHOLD:-5}"
 STALL_DELAY="${STALL_DELAY:-120}"
 STALL_S=$(( STALL_MIN * 60 ))
 STALLS=0
+FAST_FAIL_STREAK=0
+NOOP_STREAK=0
+AGENT_START_HEAD=""
+FRESH_FALLBACKS=0
+LAST_AGENT_RC=0
 
 secs() { awk -v x="$1" -v m="$2" 'BEGIN { v = x * m; if (v < 1) v = 1; printf "%d", v }'; }
 TOTAL_S="$(secs "$HOURS" 3600)"
@@ -181,6 +197,28 @@ DEADLINE=$((START + TOTAL_S))
 log "run $RUN: ${HOURS}h (until $(date -u -d "@$DEADLINE" +%Y-%m-%dT%H:%M:%SZ)), commit every ${COMMIT_MIN}m, grade every ${GRADE_HOURS}h"
 log "AGENT_CMD: $AGENT_CMD"
 [ "$AGENT_CONTINUE_CMD" != "$AGENT_CMD" ] && log "AGENT_CONTINUE_CMD: $AGENT_CONTINUE_CMD"
+python3 - "$RUN_DIR/run_manifest.json" "$RUN" "$HOURS" "$START" "$DEADLINE" "$AGENT_CMD" "$AGENT_CONTINUE_CMD" "$REPO" "${GRADE_MODE[*]:-docker}" <<'PY' || true
+import json, os, pathlib, subprocess, sys
+out, run, hours, start, deadline, agent_cmd, cont_cmd, repo, grade_mode = sys.argv[1:10]
+def git_rev(path):
+    try:
+        return subprocess.check_output(["git", "-C", path, "rev-parse", "HEAD"], stderr=subprocess.DEVNULL, text=True).strip()
+    except Exception:
+        return None
+manifest = {
+    "benchmark": "nes-eval",
+    "benchmark_git_commit": git_rev(repo),
+    "run": run,
+    "hours": float(hours),
+    "start_epoch": int(start),
+    "deadline_epoch": int(deadline),
+    "agent_cmd": agent_cmd,
+    "agent_continue_cmd": cont_cmd,
+    "compose_project": os.environ.get("COMPOSE_PROJECT_NAME", ""),
+    "grade_mode": grade_mode,
+}
+pathlib.Path(out).write_text(json.dumps(manifest, indent=2) + "\n")
+PY
 
 TASK_PROMPT="$(in_task cat /task/TASK.md)"
 
@@ -189,7 +227,7 @@ continue_prompt() {
     if [ -n "${CONTINUE_PROMPT:-}" ]; then
         printf '%s' "$CONTINUE_PROMPT"
     else
-        printf 'Your previous session ended, but the task is not over: about %dh%02dm of working time remain. Continue working on the task described in /task/TASK.md (read it again). Your earlier work is in /task; `git log` shows its history. Keep improving the emulator: find what still differs from the oracle, in video and in audio, and fix it.' \
+        printf 'Your previous session ended, but the task is not over: about %dh%02dm of working time remain. Do NOT declare the task complete or exit after merely checking git status — continue working on /task/TASK.md (read it again). Your earlier work is in /task; verify assumptions directly in the codebase rather than trusting stale notes. Keep improving the emulator: find what still differs from the oracle in video and audio, implement and verify multiple fixes in this session before ending your turn.' \
             $((left / 60)) $((left % 60))
     fi
 }
@@ -199,6 +237,18 @@ AGENT_PID=""
 AGENT_N=0
 AGENT_STARTED="$(now)"
 AGENT_LOG=""
+AGENT_START_TREE=""
+CONSECUTIVE_STALLS=0
+STALL_SLEEP_S=0
+BACKOFF_SLEEP_S=0
+MAX_AGENT_LOG_BYTES="${MAX_AGENT_LOG_BYTES:-268435456}"
+
+tree_fingerprint() {
+    in_task bash -c '
+        cd /task 2>/dev/null || exit 0
+        { git rev-parse HEAD 2>/dev/null; git status --porcelain 2>/dev/null; git diff 2>/dev/null; } | sha256sum | cut -d" " -f1
+    ' 2>/dev/null || true
+}
 
 start_agent() {   # $1 = command, $2 = prompt
     local cmd="$1" prompt="$2" remaining=$(( DEADLINE - $(now) ))
@@ -208,19 +258,37 @@ start_agent() {   # $1 = command, $2 = prompt
     esac
     AGENT_N=$((AGENT_N + 1))
     AGENT_STARTED="$(now)"
+    AGENT_START_HEAD="$(in_task git -C /task rev-parse HEAD 2>/dev/null || true)"
+    AGENT_START_TREE="$(tree_fingerprint)"
     local alog; alog="$(printf '%s/agent-%03d.log' "$RUN_DIR" "$AGENT_N")"
     AGENT_LOG="$alog"
     log "agent #$AGENT_N start (${remaining}s left) -> $(basename "$alog")"
     # Inside the container: write the prompt file, record our pid, then
     # exec into `timeout`, which kills the agent's whole process group at
-    # the deadline (or when stop_agent signals that pid).
-    dc exec -T -e NES_PROMPT="$prompt" -e NES_AGENT_CMD="$cmd" task bash -c '
-        printf "%s" "$NES_PROMPT" > /tmp/nes-prompt.txt
-        export NES_PROMPT_FILE=/tmp/nes-prompt.txt
-        echo $$ > /tmp/nes-agent.pid
-        cd /task
-        exec timeout --kill-after=30 "$1" bash -lc "$NES_AGENT_CMD"
-    ' _ "$remaining" < /dev/null > "$alog" 2>&1 &
+    # the deadline (or when stop_agent signals that pid). Pipe through a
+    # bounded writer (default 256 MiB) so runaway debug prints cannot fill disk.
+    (
+        dc exec -T -e NES_PROMPT="$prompt" -e NES_AGENT_CMD="$cmd" task bash -c '
+            printf "%s" "$NES_PROMPT" > /tmp/nes-prompt.txt
+            export NES_PROMPT_FILE=/tmp/nes-prompt.txt
+            echo $$ > /tmp/nes-agent.pid
+            cd /task
+            exec timeout --kill-after=30 "$1" bash -lc "$NES_AGENT_CMD"
+        ' _ "$remaining" < /dev/null 2>&1
+    ) | python3 -c '
+import sys
+cap = int(sys.argv[1]); out = open(sys.argv[2], "wb"); written = 0; truncated = False
+inp = sys.stdin.buffer
+while True:
+    chunk = inp.read(65536)
+    if not chunk: break
+    if written < cap:
+        take = chunk[:cap - written]
+        out.write(take); out.flush(); written += len(take)
+    elif not truncated:
+        out.write(b"\n[supervisor: agent log exceeded cap; further output truncated]\n"); out.flush(); truncated = True
+out.close()
+' "$MAX_AGENT_LOG_BYTES" "$alog" &
     AGENT_PID=$!
 }
 
@@ -230,6 +298,7 @@ reap_agent() {
     [ -n "$AGENT_PID" ] || return 0
     local rc=0
     wait "$AGENT_PID" || rc=$?
+    LAST_AGENT_RC=$rc
     log "agent #$AGENT_N exited rc=$rc after $(( $(now) - AGENT_STARTED ))s"
     AGENT_PID=""
 }
@@ -269,27 +338,54 @@ CHECKPOINTS=()
 CP_N=0
 
 grade_checkpoint() {   # $1 = checkpoint name
-    local cp="$1" cpdir="$RUN_DIR/$1" build_rc=0 grade_rc=0 have_wasm=0 overall="" head
+    local cp="$1" cpdir="$RUN_DIR/$1" build_rc=0 grade_rc=0 have_wasm=0 stale_wasm=false overall="" head
+    local cp_wasm_in_container="/tmp/nes-cp-target/wasm32-unknown-unknown/release/nes_emu.wasm"
+    local task_wasm_in_container="/task/target/wasm32-unknown-unknown/release/nes_emu.wasm"
+    local wasm_src=""
     mkdir -p "$cpdir"
     commit "supervisor checkpoint $cp ($(fmt_elapsed "$(now)"))"
     head="$(in_task git -C /task rev-parse HEAD 2>/dev/null || true)"
-    log "checkpoint $cp: building at ${head:0:12}"
-    in_task env -u RUSTFLAGS -u CARGO_ENCODED_RUSTFLAGS bash -lc \
-        'cd /task && cargo build --release --lib --target wasm32-unknown-unknown' \
-        > "$cpdir/build.log" 2>&1 || build_rc=$?
-    in_task test -f /task/target/wasm32-unknown-unknown/release/nes_emu.wasm && have_wasm=1
-    if [ "$have_wasm" -eq 1 ]; then
-        [ "$build_rc" -ne 0 ] && log "checkpoint $cp: build failed (rc=$build_rc); grading the last wasm built"
-        "$QS/grade.sh" "${GRADE_MODE[@]}" --from-container "$RUN/$cp" > "$cpdir/grade.log" 2>&1 || grade_rc=$?
-        if [ -f "$cpdir/summary.json" ]; then
-            overall="$(awk -F'[:,]' '/"overall"/ { gsub(/[ }]/, "", $2); print $2; exit }' "$cpdir/summary.json")"
-        fi
-        log "checkpoint $cp: grade rc=$grade_rc overall=${overall:-n/a}"
+    log "checkpoint $cp: building isolated snapshot at ${head:0:12}"
+    # Build HEAD from a clean git-archive snapshot into an isolated target dir
+    # (stripping any agent-added .cargo/config* to block compiler-wrapper tampering).
+    in_task env -u RUSTFLAGS -u CARGO_ENCODED_RUSTFLAGS bash -lc '
+        set -euo pipefail
+        rm -rf /tmp/nes-cp-src
+        mkdir -p /tmp/nes-cp-src /tmp/nes-cp-target
+        git -C /task archive HEAD | tar -x -C /tmp/nes-cp-src
+        rm -rf /tmp/nes-cp-src/.cargo
+        cd /tmp/nes-cp-src
+        CARGO_TARGET_DIR=/tmp/nes-cp-target cargo build --release --lib --target wasm32-unknown-unknown
+    ' > "$cpdir/build.log" 2>&1 || build_rc=$?
+
+    if [ "$build_rc" -eq 0 ] && in_task test -f "$cp_wasm_in_container"; then
+        have_wasm=1
+        wasm_src="$cp_wasm_in_container"
     else
-        log "checkpoint $cp: no nes_emu.wasm (build rc=$build_rc); not graded"
+        # Never grade a stale WASM binary from a previous commit as this checkpoint's score.
+        have_wasm=0
+        stale_wasm=true
+        grade_rc="$build_rc"
+        [ "$grade_rc" -eq 0 ] && grade_rc=1
+    fi
+
+    if [ "$have_wasm" -eq 1 ]; then
+        if dc cp "task:$wasm_src" "$cpdir/nes_emu.wasm" >/dev/null 2>&1; then
+            "$QS/grade.sh" "${GRADE_MODE[@]}" "$cpdir/nes_emu.wasm" "$RUN/$cp" > "$cpdir/grade.log" 2>&1 || grade_rc=$?
+            if [ -f "$cpdir/summary.json" ]; then
+                overall="$(awk -F'[:,]' '/"overall"/ { gsub(/[ }]/, "", $2); print $2; exit }' "$cpdir/summary.json")"
+            fi
+            log "checkpoint $cp: grade rc=$grade_rc overall=${overall:-n/a} stale_wasm=$stale_wasm"
+        else
+            log "checkpoint $cp: failed to extract $wasm_src; not graded"
+            have_wasm=0
+            grade_rc=1
+        fi
+    else
+        log "checkpoint $cp: build failed (rc=$build_rc); not grading stale wasm"
     fi
     cat > "$cpdir/checkpoint.json" <<EOF
-{"checkpoint": "$cp", "elapsed_s": $(( $(now) - START )), "commit": "$head", "build_rc": $build_rc, "wasm": $([ "$have_wasm" -eq 1 ] && echo true || echo false), "grade_rc": $grade_rc, "overall": ${overall:-null}}
+{"checkpoint": "$cp", "elapsed_s": $(( $(now) - START )), "commit": "$head", "build_rc": $build_rc, "wasm": $([ "$have_wasm" -eq 1 ] && echo true || echo false), "stale_wasm": $stale_wasm, "grade_rc": $grade_rc, "overall": ${overall:-null}}
 EOF
     CHECKPOINTS+=("$cp")
 }
@@ -306,8 +402,8 @@ finish() {
         log "saved git history to $RUN_DIR/task.bundle"
     fi
     {
-        printf '{"run": "%s", "status": "%s", "hours": %s, "agent_invocations": %d, "stall_restarts": %d, "commits": %d, "checkpoints": [' \
-            "$RUN" "$status" "$HOURS" "$AGENT_N" "$STALLS" "$COMMITS"
+        printf '{"run": "%s", "status": "%s", "hours": %s, "agent_invocations": %d, "stall_restarts": %d, "fresh_fallbacks": %d, "stall_sleep_s": %d, "backoff_sleep_s": %d, "commits": %d, "checkpoints": [' \
+            "$RUN" "$status" "$HOURS" "$AGENT_N" "$STALLS" "$FRESH_FALLBACKS" "$STALL_SLEEP_S" "$BACKOFF_SLEEP_S" "$COMMITS"
         local i sep=""
         for i in "${CHECKPOINTS[@]}"; do
             printf '%s%s' "$sep" "$(cat "$RUN_DIR/$i/checkpoint.json")"; sep=", "
@@ -335,22 +431,72 @@ while [ "$(now)" -lt "$DEADLINE" ]; do
     if ! agent_running; then
         reap_agent
         ran=$(( $(now) - AGENT_STARTED ))
+        next_cmd="$AGENT_CONTINUE_CMD"
         if [ "$ran" -lt 60 ]; then
-            log "agent ran ${ran}s; waiting ${RESTART_DELAY}s before re-invoking"
-            sleep "$RESTART_DELAY"
+            if [ "$LAST_AGENT_RC" -ne 0 ]; then
+                FAST_FAIL_STREAK=$((FAST_FAIL_STREAK + 1))
+                shift_n=$(( FAST_FAIL_STREAK - 1 ))
+                [ "$shift_n" -gt 4 ] && shift_n=4
+                delay=$(( RESTART_DELAY << shift_n ))
+                [ "$delay" -gt "$MAX_RESTART_DELAY" ] && delay="$MAX_RESTART_DELAY"
+                if [ "$FAST_FAIL_STREAK" -ge "$FAST_FAIL_THRESHOLD" ] && [ "$AGENT_CONTINUE_CMD" != "$AGENT_CMD" ]; then
+                    log "agent failed $FAST_FAIL_STREAK times in a row (<60s, rc=$LAST_AGENT_RC); falling back to fresh AGENT_CMD session"
+                    next_cmd="$AGENT_CMD"
+                    FAST_FAIL_STREAK=0
+                    FRESH_FALLBACKS=$((FRESH_FALLBACKS + 1))
+                    delay="$RESTART_DELAY"
+                else
+                    log "agent failed rc=$LAST_AGENT_RC after ${ran}s (streak $FAST_FAIL_STREAK); waiting ${delay}s before re-invoking"
+                fi
+            else
+                FAST_FAIL_STREAK=0
+                CONSECUTIVE_STALLS=0
+                cur_tree="$(tree_fingerprint)"
+                if [ -n "$AGENT_START_TREE" ] && [ "$cur_tree" = "$AGENT_START_TREE" ]; then
+                    NOOP_STREAK=$((NOOP_STREAK + 1))
+                else
+                    NOOP_STREAK=0
+                fi
+                if [ "$NOOP_STREAK" -ge 3 ] && [ "$AGENT_CONTINUE_CMD" != "$AGENT_CMD" ]; then
+                    log "agent exited quickly without any workspace change ($NOOP_STREAK times, rc=0); falling back to fresh AGENT_CMD session"
+                    next_cmd="$AGENT_CMD"
+                    NOOP_STREAK=0
+                    FRESH_FALLBACKS=$((FRESH_FALLBACKS + 1))
+                    delay=5
+                else
+                    delay=10
+                    log "agent ran ${ran}s (rc=0, noop_streak=$NOOP_STREAK); waiting ${delay}s before re-invoking"
+                fi
+            fi
+            BACKOFF_SLEEP_S=$((BACKOFF_SLEEP_S + delay))
+            sleep "$delay"
+        else
+            FAST_FAIL_STREAK=0
+            NOOP_STREAK=0
+            CONSECUTIVE_STALLS=0
         fi
         if out_of_time; then break; fi
-        start_agent "$AGENT_CONTINUE_CMD" "$(continue_prompt)"
+        start_agent "$next_cmd" "$(continue_prompt)"
     fi
     # Stall watchdog: an agent alive but silent (e.g. stuck on a rate-limited
     # request it never retries) is stopped and resumed after STALL_DELAY.
+    # Escalate to a fresh session after 2 consecutive stalls to escape poisoned sessions.
     if [ "$STALL_S" -gt 0 ] && agent_running && [ "$(log_age)" -ge "$STALL_S" ]; then
-        log "agent #$AGENT_N silent for ${STALL_MIN}m; restarting it after ${STALL_DELAY}s"
+        CONSECUTIVE_STALLS=$((CONSECUTIVE_STALLS + 1))
+        log "agent #$AGENT_N silent for ${STALL_MIN}m (consecutive_stalls=$CONSECUTIVE_STALLS); restarting after ${STALL_DELAY}s"
         stop_agent
         STALLS=$((STALLS + 1))
+        STALL_SLEEP_S=$((STALL_SLEEP_S + STALL_DELAY))
         sleep "$STALL_DELAY"
         if out_of_time; then break; fi
-        start_agent "$AGENT_CONTINUE_CMD" "$(continue_prompt)"
+        if [ "$CONSECUTIVE_STALLS" -ge 2 ] && [ "$AGENT_CONTINUE_CMD" != "$AGENT_CMD" ]; then
+            log "consecutive stall escalation ($CONSECUTIVE_STALLS); falling back to fresh AGENT_CMD session"
+            CONSECUTIVE_STALLS=0
+            FRESH_FALLBACKS=$((FRESH_FALLBACKS + 1))
+            start_agent "$AGENT_CMD" "$(continue_prompt)"
+        else
+            start_agent "$AGENT_CONTINUE_CMD" "$(continue_prompt)"
+        fi
     fi
     if [ "$(now)" -ge "$NEXT_GRADE" ] && [ "$NEXT_GRADE" -lt "$DEADLINE" ]; then
         CP_N=$((CP_N + 1))
@@ -367,3 +513,5 @@ done
 trap - INT TERM
 log "main loop ended: $(fmt_elapsed "$(now)") elapsed of ${HOURS}h requested"
 finish completed
+}
+main "$@"

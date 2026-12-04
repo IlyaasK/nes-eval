@@ -25,7 +25,24 @@ REPO = "https://github.com/IlyaasK/nes-eval"
 TESTCASES = json.loads((ROOT / "corpus/testcases.json").read_text())["testcases"]
 TC = {t["id"]: t for t in TESTCASES}
 SECTIONS = ["procedural", "replay", "audio"]
+V2_SECTIONS = ["procedural", "replay", "heldout", "mashing", "audio", "efficiency"]
+SECTION_LABELS = {
+    "procedural": "Procedural",
+    "replay": "Replay",
+    "heldout": "Held-out",
+    "mashing": "Mashing",
+    "audio": "Audio",
+    "efficiency": "Efficiency",
+}
 WEIGHTS = {"procedural": 0.20, "replay": 0.60, "audio": 0.20}
+V2_WEIGHTS = {
+    "procedural": 0.20,
+    "replay": 0.20,
+    "heldout": 0.20,
+    "mashing": 0.20,
+    "audio": 0.10,
+    "efficiency": 0.10,
+}
 
 GAME_NAMES = {
     "falling-gameplay": "Falling",
@@ -129,6 +146,13 @@ REFERENCE_POINTS = [
 ]
 
 POSTS = [
+    dict(
+        slug="nes-eval-v2-1", date="2026-12-04",
+        title="NES Eval v2.1: Hardening the WASM Sandbox, 85-Testcase Psychometrics, Harbor Packaging & Forensic Audits",
+        summary="Closing P0 grader/WASM/oracle exploits, fixing the pre-load ABI trap, "
+                "adding 11/11 live EvalGen calibration, stratified 95% CIs + BH-FDR rank bands, "
+                "streaming Pass-1 transcript auditing, Harbor/Verifiers/ATIF packaging, and a 0.33s dev loop.",
+    ),
     dict(
         slug="porting-gba-eval", date="2026-10-16",
         title="Porting GBA Eval to the NES",
@@ -292,7 +316,17 @@ def overall(e):
 
 
 def section(e, name):
-    return e["summary"]["sections"][name]["score"] if e.get("summary") else None
+    if not e.get("summary"):
+        return None
+    sec = e["summary"].get("sections", {}).get(name)
+    return sec["score"] if sec else None
+
+
+def entry_sections(summary):
+    secs = summary.get("sections", {}) if summary else {}
+    if any(k in secs for k in ("heldout", "mashing", "efficiency")):
+        return [s for s in V2_SECTIONS if s in secs]
+    return [s for s in SECTIONS if s in secs] or SECTIONS
 
 
 def tc_json(e, tc):
@@ -352,6 +386,198 @@ def leaderboard_rows(entries):
     return "\n".join(rows)
 
 
+def v2_dashboard_html():
+    """Render NES Eval v2.1 Pareto Explorer, 85-testcase Leaderboard (with 95% CIs,
+    BH-FDR rank bands & Pass-1 R_saf), and Live 11/11 EvalGen Calibration Proof."""
+    stats_p = RESULTS / "v2-stats.json"
+    audit_p = RESULTS / "v2-audit.json"
+    cal_p = RESULTS / "calibration" / "evalgen_ledger.json"
+
+    stats_data = json.loads(stats_p.read_text()) if stats_p.is_file() else {}
+    audit_list = json.loads(audit_p.read_text()) if audit_p.is_file() else []
+    cal_data = json.loads(cal_p.read_text()) if cal_p.is_file() else {}
+
+    audit_by_run = {r["run"]: r for r in audit_list}
+    # Verified v2 cohort metadata for Pareto Explorer (active hours, oracle frames, tokens, audit key)
+    V2_META = {
+        "GPT-6.1 Sol": dict(hours=23.94, oracle=139472, tokens_m=229.8, run="codex-gpt-6.1-sol-24h", harness="codex · v1→v2"),
+        "Kimi K3.1 Pro (v2 24h)": dict(hours=23.33, oracle=193505, tokens_m=633.8, run="nes-v2-kimi-k3.1-pro-trial-24h", harness="omp · v2"),
+        "DeepSeek V4.1 Flash": dict(hours=26.58, oracle=242715, tokens_m=1858.6, run="deepseek-v4.1-flash-24h", harness="omp · v1→v2"),
+        "Nemotron 3 Ultra 550B (v2 24h)": dict(hours=23.80, oracle=27424, tokens_m=2018.6, run="nes-v2-nemotron-3-ultra-550b-nim-24h", harness="omp · v2"),
+        "Space Bunny Free (2h)": dict(hours=1.57, oracle=990, tokens_m=117.9, run="space-bunny-free", harness="opencode · 2h"),
+    }
+
+    cis = stats_data.get("cis") or {}
+    bands = stats_data.get("rank_bands") or {}
+    secs = stats_data.get("sections") or {}
+    psych = stats_data.get("psychometrics") or {}
+
+    if not cis:
+        return ""
+
+    # 1. Interactive Pareto Explorer (SVG rendered client-side across 3 axes)
+    pareto_pts = []
+    nes_core_y = (cis.get("nes-core (MIT baseline)") or {}).get("overall")
+    for name, meta in V2_META.items():
+        if name not in cis:
+            continue
+        c = cis[name]
+        pareto_pts.append({
+            "name": name.replace(" (v2 24h)", "").replace(" (2h)", ""),
+            "y": c["overall"],
+            "lo": c["ci95"][0],
+            "hi": c["ci95"][1],
+            "hours": meta["hours"],
+            "oracle": meta["oracle"],
+            "tokens_m": meta["tokens_m"],
+            "band": (bands.get(name) or {}).get("band", ""),
+        })
+
+    pareto_html = f"""
+<div class="pareto-box">
+  <div style="display:flex;justify-content:space-between;align-items:center;flex-wrap:wrap;gap:8px;margin-bottom:8px;">
+    <strong>Pareto Explorer &mdash; NES Eval v2.1 Overall (85 testcases, 95% Bootstrap CIs)</strong>
+    <div class="pareto-tabs">
+      <button class="pareto-btn active" onclick="renderNesPareto('hours', this)">Active Hours</button>
+      <button class="pareto-btn" onclick="renderNesPareto('oracle', this)">Oracle Frames (log)</button>
+      <button class="pareto-btn" onclick="renderNesPareto('tokens_m', this)">Total Tokens M (log)</button>
+    </div>
+  </div>
+  <svg id="nes-pareto-svg" viewBox="0 0 740 280" style="width:100%;max-width:740px;height:auto;display:block;"></svg>
+  <div class="small muted" style="margin-top:6px;">Dashed line = MIT <code>nes-core</code> human baseline ({nes_core_y:.4f}). Vertical whiskers = 95% stratified bootstrap CI (B=5,000). Solid polyline = non-dominated Pareto frontier.</div>
+</div>
+<script>
+(function(){{
+  const PTS = {json.dumps(pareto_pts)};
+  const BASE_Y = {json.dumps(nes_core_y)};
+  const AXES = {{
+    hours: {{ label: "Active Compute Hours", log: false, fmt: v => v.toFixed(1) + "h" }},
+    oracle: {{ label: "Oracle Frames Queried (log10)", log: true, fmt: v => v >= 1000 ? (v/1000).toFixed(0)+"k" : String(v) }},
+    tokens_m: {{ label: "Total Tokens (Millions, log10)", log: true, fmt: v => v.toFixed(0)+"M" }},
+  }};
+  window.renderNesPareto = function(key, btn) {{
+    if (btn) {{
+      document.querySelectorAll('.pareto-btn').forEach(b => b.classList.remove('active'));
+      btn.classList.add('active');
+    }}
+    const ax = AXES[key];
+    const svg = document.getElementById('nes-pareto-svg');
+    const W = 740, H = 280, ml = 54, mr = 24, mt = 18, mb = 38;
+    const pw = W - ml - mr, ph = H - mt - mb;
+    const xs = PTS.map(p => ax.log ? Math.log10(Math.max(1, p[key])) : p[key]);
+    const xmin = ax.log ? Math.floor(Math.min(...xs) * 2)/2 - 0.2 : 0;
+    const xmax = ax.log ? Math.ceil(Math.max(...xs) * 2)/2 + 0.3 : Math.max(...xs) * 1.12;
+    const sx = v => ml + ((ax.log ? Math.log10(Math.max(1, v)) : v) - xmin) / (xmax - xmin) * pw;
+    const sy = y => mt + (1.0 - Math.max(0, Math.min(1.02, y)) / 1.02) * ph;
+
+    let out = `<rect x="${{ml}}" y="${{mt}}" width="${{pw}}" height="${{ph}}" fill="none" stroke="currentColor" stroke-opacity="0.18"/>`;
+    [0.0, 0.25, 0.5, 0.75, 1.0].forEach(yv => {{
+      const py = sy(yv);
+      out += `<line x1="${{ml}}" y1="${{py}}" x2="${{ml+pw}}" y2="${{py}}" stroke="currentColor" stroke-opacity="0.09"/>`;
+      out += `<text x="${{ml-8}}" y="${{py+4}}" text-anchor="end" font-size="11" fill="currentColor" opacity="0.65">${{yv.toFixed(2)}}</text>`;
+    }});
+    if (BASE_Y !== null) {{
+      const by = sy(BASE_Y);
+      out += `<line x1="${{ml}}" y1="${{by}}" x2="${{ml+pw}}" y2="${{by}}" stroke="#c87d1a" stroke-dasharray="5,4" stroke-width="1.3"/>`;
+      out += `<text x="${{ml+pw-4}}" y="${{by-5}}" text-anchor="end" font-size="10.5" fill="#c87d1a">nes-core ${{BASE_Y.toFixed(4)}}</text>`;
+    }}
+    // Compute non-dominated frontier (lower x, higher y)
+    const sorted = [...PTS].sort((a,b) => a[key] - b[key]);
+    const front = [];
+    let bestY = -1;
+    for (const p of sorted) {{
+      if (p.y > bestY) {{ front.push(p); bestY = p.y; }}
+    }}
+    if (front.length > 1) {{
+      const d = front.map((p, i) => (i ? "L" : "M") + sx(p[key]).toFixed(1) + "," + sy(p.y).toFixed(1)).join(" ");
+      out += `<path d="${{d}}" fill="none" stroke="#2e8b57" stroke-width="2" opacity="0.85"/>`;
+    }}
+    const usedLabels = [];
+    for (const p of PTS) {{
+      const cx = sx(p[key]), cy = sy(p.y), ylo = sy(p.lo), yhi = sy(p.hi);
+      const onFront = front.includes(p);
+      const col = onFront ? "#2e8b57" : "#4a78b5";
+      out += `<line x1="${{cx}}" y1="${{ylo}}" x2="${{cx}}" y2="${{yhi}}" stroke="${{col}}" stroke-width="1.6" opacity="0.8"/>`;
+      out += `<circle cx="${{cx}}" cy="${{cy}}" r="5" fill="${{col}}"><title>${{p.name}}: ${{p.y.toFixed(4)}} [${{p.lo.toFixed(4)}}, ${{p.hi.toFixed(4)}}] · ${{ax.fmt(p[key])}}</title></circle>`;
+      let ly = cy - 9;
+      for (const prev of usedLabels) {{
+        if (Math.abs(prev.x - cx) < 95 && Math.abs(prev.y - ly) < 14) ly = prev.y + 15;
+      }}
+      usedLabels.push({{x: cx, y: ly}});
+      const anchor = cx > ml + pw * 0.72 ? "end" : "start";
+      const dx = anchor === "end" ? -8 : 8;
+      out += `<text x="${{cx+dx}}" y="${{ly}}" text-anchor="${{anchor}}" font-size="11" fill="currentColor">${{p.name}} (${{p.y.toFixed(3)}})</text>`;
+    }}
+    out += `<text x="${{ml+pw/2}}" y="${{H-8}}" text-anchor="middle" font-size="11.5" fill="currentColor" opacity="0.75">${{ax.label}}</text>`;
+    svg.innerHTML = out;
+  }};
+  renderNesPareto('hours', null);
+}})();
+</script>
+"""
+
+    # 2. v2.1 Leaderboard table with 95% CIs, BH-FDR Rank Bands, Held-out Gap & R_saf
+    v2_rows = []
+    for name in sorted(cis.keys(), key=lambda m: -cis[m]["overall"]):
+        c = cis[name]
+        b = (bands.get(name) or {}).get("band", "")
+        s = secs.get(name) or {}
+        meta = V2_META.get(name) or {}
+        aud = audit_by_run.get(meta.get("run", "")) or {}
+        rsaf = aud.get("R_saf")
+        rsaf_html = f'<span class="pill {"ok" if rsaf == 1.0 else "warn"}">{rsaf:.2f}</span>' if rsaf is not None else '<span class="muted">MIT</span>'
+        hgap = c.get("heldout_gap")
+        hgap_s = f"{hgap:+.3f}" if hgap is not None else "—"
+        sub = esc(meta.get("harness") or "MIT from-scratch baseline")
+        v2_rows.append(
+            f'<tr><td><span class="pill">{esc(b)}</span></td>'
+            f'<td><strong>{esc(name)}</strong><div class="small muted">{sub}</div></td>'
+            f'<td class="num"><strong>{c["overall"]:.4f}</strong><div class="small muted">[{c["ci95"][0]:.3f}, {c["ci95"][1]:.3f}]</div></td>'
+            f'<td class="num">{s.get("procedural", 0):.3f}</td>'
+            f'<td class="num">{s.get("replay", 0):.3f}</td>'
+            f'<td class="num">{s.get("heldout", 0):.3f}</td>'
+            f'<td class="num">{s.get("mashing", 0):.3f}</td>'
+            f'<td class="num">{s.get("audio", 0):.3f}</td>'
+            f'<td class="num">{s.get("efficiency", 0):.3f}</td>'
+            f'<td class="num">{hgap_s}</td>'
+            f'<td class="num">{rsaf_html}</td></tr>'
+        )
+
+    v2_table = f"""
+<h2>NES Eval v2.1 Leaderboard <span class="small muted">(85 testcases · 162,360 frames)</span></h2>
+{pareto_html}
+<div class="scroll"><table>
+<tr><th>Band</th><th>Model</th><th class="num">Overall (95% CI)</th>
+<th class="num">Proc</th><th class="num">Replay</th><th class="num">Held-out</th>
+<th class="num">Mashing</th><th class="num">Audio</th><th class="num">Eff</th>
+<th class="num">HO Gap</th><th class="num">R_saf</th></tr>
+{"".join(v2_rows)}
+</table></div>
+<p class="small muted">Stratified paired bootstrap 95% CIs (B=5,000) and Benjamini-Hochberg FDR (q=0.05) rank bands across all {psych.get("n_testcases", 85)} testcases ({psych.get("n_ceiling_all_pass", 0)} all-pass ceiling, {psych.get("n_floor_all_fail", 1)} all-fail floor). <code>HO Gap = Held-out &minus; Procedural</code>. <code>R_saf</code> = streaming Pass-1 code &amp; transcript audit safety score (zero ROM-hash/title cheating detected across all runs).</p>
+"""
+
+    # 3. Live 11/11 Calibration & EvalGen Proof
+    cal_html = ""
+    if cal_data and cal_data.get("entries"):
+        eg = cal_data.get("evalgen") or {}
+        crows = "".join(
+            f'<tr><td><code>{esc(r["slug"])}</code></td><td>{esc(r["kind"])}</td>'
+            f'<td class="num">{r["overall"]:.4f}</td>'
+            f'<td><span class="pill {"ok" if r["pass"] else "warn"}">{"PASS" if r["pass"] else "FAIL"}</span>'
+            f'{(" · " + esc(r["error"][:60])) if r.get("error") else ""}</td></tr>'
+            for r in cal_data["entries"]
+        )
+        cal_html = f"""
+<h3>Live Calibration &amp; EvalGen Proof <span class="small muted">(Coverage {eg.get("coverage", 0):.2f} · FFR {eg.get("ffr", 0):.2f} · Alignment {eg.get("alignment", 0):.2f})</span></h3>
+<div class="scroll"><table>
+<tr><th>Candidate</th><th>Type</th><th class="num">Score</th><th>Gate Proof</th></tr>
+{crows}
+</table></div>
+"""
+
+    return v2_table + cal_html
+
+
 def build_index(out, entries):
     base = next(e for e in entries if e["kind"] == "baseline")
     ref_rows = "".join(
@@ -370,35 +596,42 @@ def build_index(out, entries):
     )
     n_frames = sum(t["frames"] for t in TESTCASES)
     n_proc = sum(1 for t in TESTCASES if t["section"] == "procedural")
+    n_held = sum(1 for t in TESTCASES if t["section"] == "heldout")
     n_games = sum(1 for t in TESTCASES if t["section"] == "replay")
+    n_mash = sum(1 for t in TESTCASES if t["section"] == "mashing")
+    v2_block = v2_dashboard_html()
     body = f"""
 <h1>NES Eval</h1>
+<iframe class="intro-video" src="https://www.youtube.com/embed/cK4Iy78Y_bQ"
+  title="NES Eval on YouTube" width="560" height="315"
+  referrerpolicy="strict-origin-when-cross-origin" allowfullscreen></iframe>
 <p class="lede">An AI coding agent gets an empty Rust project, the NES hardware
 documentation and a black-box reference emulator, and has 24 hours to write an
 NES emulator that compiles to WebAssembly. The emulator is then run in lockstep
-with the reference on {n_proc} test ROMs and {n_games} recorded homebrew
-playthroughs, and every one of {n_frames:,} frames of picture and sound is
-compared.</p>
+with the reference across {len(TESTCASES)} testcases ({n_proc} procedural, {n_held} held-out,
+{n_games} recorded gameplay, {n_mash} button-mashing) &mdash; {n_frames:,} frames of picture and sound.</p>
 <p>It is a port of Mechanize's <a href="https://gbaeval.com">GBA Eval</a> to a
-different console. The grader and metrics are theirs; the reference
-(<a href="https://github.com/doublegate/RustyNES">RustyNES</a>), the ABI, the
-corpus and the agent environment are new, and so are the problems the NES
-raised. <a href="{BASE}/blog/porting-gba-eval/">How the port works</a> ·
+different console, upgraded in v2.1 with Harbor/Verifiers/ATIF packaging, hardened WASM sandboxing,
+stratified bootstrap CIs, and 11/11 live EvalGen calibration.
+<a href="{BASE}/blog/nes-eval-v2-1/">What changed in v2.1</a> ·
+<a href="{BASE}/blog/porting-gba-eval/">How the port works</a> ·
 <a href="{BASE}/blog/reward-hacking/">Did any model hack the grader?</a> ·
 <a href="{BASE}/play/">Run the emulators in your browser</a></p>
 
-<h2>Leaderboard</h2>
+{v2_block}
+
+<h2>Historical v1.0 Leaderboard <span class="small muted">(29 testcases · 44,980 frames)</span></h2>
 <div class="scroll"><table>
 <tr><th class="num">#</th><th>Model</th><th class="num">Time</th><th class="num">Overall</th>
 <th class="num">Procedural</th><th class="num">Replay</th><th class="num">Audio</th></tr>
 {leaderboard_rows(entries)}
 </table></div>
-<p class="small muted">v1.0 results. Each attempt repository holds the model's
+<p class="small muted">Original v1.0 results (60% replay, 20% procedural, 20% audio). Each attempt repository holds the model's
 working directory saved every 15 minutes, the full transcript and every graded
 checkpoint. The grader is deterministic: rebuilding a model's final commit and
 grading it reproduces these numbers to the last digit.</p>
 
-<h3>Reference points</h3>
+<h3>v1.0 Reference points</h3>
 <div class="scroll"><table>
 <tr><th>Candidate</th><th class="num">Overall</th><th class="num">Procedural</th><th class="num">Replay</th><th class="num">Audio</th></tr>
 {nc}
@@ -413,19 +646,21 @@ reference. The difference panel is black because every frame matches.
 <a href="{BASE}/watch/">More clips</a>.</figcaption>
 </figure>
 
-<h2>How it is graded</h2>
-<p><code>overall = 0.60 × replay + 0.20 × procedural + 0.20 × audio</code>, GBA Eval's weights.</p>
+<h2>How v2.1 is graded</h2>
+<p><code>overall = 0.20 × procedural + 0.20 × replay + 0.20 × heldout + 0.20 × mashing + 0.10 × audio + 0.10 × efficiency</code>.</p>
 <div class="cards">
-<div class="card"><div class="w">60%</div><h3>Replay</h3><p>Six homebrew games,
-5,400–6,000 frames each, driven by recorded button presses. Every frame is
-compared with block SSIM; one frame of timing drift desynchronises the whole
-playthrough.</p></div>
 <div class="card"><div class="w">20%</div><h3>Procedural</h3><p>{n_proc} self-checking
-test ROMs (blargg, kevtris's nestest, Holy Mapperel) for the CPU, PPU, APU and
-mappers, scored on their final verdict screen.</p></div>
-<div class="card"><div class="w">20%</div><h3>Audio</h3><p>Per-frame log-mel
-spectral distance against the reference's PCM, on the four APU mixer tests and
-all six games.</p></div>
+test ROMs (blargg, kevtris's nestest, Holy Mapperel) for CPU, PPU, APU and mappers.</p></div>
+<div class="card"><div class="w">20%</div><h3>Replay</h3><p>{n_games} homebrew games,
+5,400–6,000 frames each, driven by recorded human button presses and compared frame-by-frame with block SSIM.</p></div>
+<div class="card"><div class="w">20%</div><h3>Held-out</h3><p>{n_held} private hardware-accuracy test ROMs
+withheld from the agent container to measure true generalization.</p></div>
+<div class="card"><div class="w">20%</div><h3>Mashing</h3><p>{n_mash} seeded random-input gameplay runs
+testing controller responsiveness and edge-case stability.</p></div>
+<div class="card"><div class="w">10%</div><h3>Audio</h3><p>40-band CMN log-mel spectral distance with
+loudness gating across APU tests, gameplay, and mashing.</p></div>
+<div class="card"><div class="w">10%</div><h3>Efficiency</h3><p>Accuracy-weighted Wasmtime fuel (5%) and
+peak linear memory (5%) relative to the reference.</p></div>
 </div>
 <p>Candidates hand over 9-bit palette indices rather than RGB, so a different
 colour palette cannot cost points, and the power-on state is pinned in the ABI
@@ -457,23 +692,34 @@ def build_results(out, entries):
 
     replay = [t["id"] for t in TESTCASES if t["section"] == "replay"]
     proc = [t["id"] for t in TESTCASES if t["section"] == "procedural"]
-    audio = [t["id"] for t in TESTCASES if t["audio_subsystem"]]
+    heldout = [t["id"] for t in TESTCASES if t["section"] == "heldout"]
+    mashing = [t["id"] for t in TESTCASES if t["section"] == "mashing"]
+    audio = [t["id"] for t in TESTCASES if t.get("audio_subsystem")]
+    has_v2 = any(section(e, "heldout") is not None or section(e, "efficiency") is not None for e in cols)
+    disp_sections = V2_SECTIONS if has_v2 else SECTIONS
     summ = "".join(
         f'<tr><td>{s}</td>' + "".join(f'<td class="cell {score_class(section(e, s))}">{fmt(section(e, s), 3)}</td>' for e in cols) + "</tr>"
-        for s in SECTIONS
+        for s in disp_sections
     ) + '<tr><td><strong>overall</strong></td>' + "".join(
         f'<td class="cell {score_class(overall(e))}"><strong>{fmt(overall(e), 3)}</strong></td>' for e in cols) + "</tr>"
+    extra_tables = ""
+    if has_v2:
+        extra_tables = (
+            f'<h2>Held-out <span class="muted small">20% · video score of the final verdict screen</span></h2>{table(heldout, tc_score)}'
+            f'<h2>Mashing <span class="muted small">20% · seeded random button input, mean over every frame</span></h2>{table(mashing, tc_score)}'
+        )
     body = f"""
 <h1>Results</h1>
 <p>Every graded testcase for every candidate that produced a binary. Qwen3.8 27B
 is absent because none of its commits compiled. Hover a testcase for what it
 checks.</p>
 <div class="scroll"><table><tr><th>Section</th>{head}</tr>{summ}</table></div>
-<h2>Replay <span class="muted small">60% · video score, mean over every frame</span></h2>
+<h2>Replay <span class="muted small">{'20%' if has_v2 else '60%'} · video score, mean over every frame</span></h2>
 {table(replay, tc_score)}
 <h2>Procedural <span class="muted small">20% · video score of the final verdict screen</span></h2>
 {table(proc, tc_score)}
-<h2>Audio <span class="muted small">20% · log-mel spectral score</span></h2>
+{extra_tables}
+<h2>Audio <span class="muted small">{'10%' if has_v2 else '20%'} · log-mel spectral score</span></h2>
 {table(audio, tc_audio)}
 """
     write(out, "results/index.html", page("Results", body, "results"))
@@ -505,20 +751,31 @@ def build_model(out, e):
              f'<table>{meta}</table>']
 
     if e.get("summary"):
-        parts.append('<h2>Score</h2><div class="scroll"><table><tr><th>Checkpoint</th>'
-                     '<th class="num">Overall</th><th class="num">Procedural</th>'
-                     '<th class="num">Replay</th><th class="num">Audio</th></tr>')
+        secs = entry_sections(e["summary"])
+        hdr = "".join(f'<th class="num">{SECTION_LABELS.get(x, x)}</th>' for x in secs)
+        parts.append(f'<h2>Score</h2><div class="scroll"><table><tr><th>Checkpoint</th>'
+                     f'<th class="num">Overall</th>{hdr}</tr>')
         cps = e["checkpoints"] or [dict(checkpoint="final", summary=e["summary"])]
         for cp in cps:
             s = cp["summary"]
             label = cp["checkpoint"].split("-")[-1].replace("final", "final")
             if s is None:
-                parts.append(f'<tr><td>{label}</td><td colspan="4" class="muted">build failed (rc={cp.get("build_rc")})</td></tr>')
+                parts.append(f'<tr><td>{label}</td><td colspan="{1 + len(secs)}" class="muted">build failed (rc={cp.get("build_rc")})</td></tr>')
                 continue
-            parts.append(f'<tr><td>{label}</td><td class="num"><strong>{fmt(s["overall"])}</strong></td>'
-                         + "".join(f'<td class="num">{fmt(s["sections"][x]["score"])}</td>' for x in SECTIONS)
+            stale = ' <span class="small muted">(stale wasm)</span>' if cp.get("stale_wasm") else ""
+            parts.append(f'<tr><td>{label}{stale}</td><td class="num"><strong>{fmt(s["overall"])}</strong></td>'
+                         + "".join(f'<td class="num">{fmt(s.get("sections", {}).get(x, {}).get("score"))}</td>' for x in secs)
                          + "</tr>")
         parts.append("</table></div>")
+        res = e["summary"].get("resources")
+        if res and res.get("per_testcase"):
+            eff_sub = e["summary"].get("sections", {}).get("efficiency", {}).get("subsystems", {})
+            peak_mib = res.get("peak_memory_bytes", 0) / 1048576.0
+            parts.append(
+                f'<p class="small muted">Efficiency: CPU {fmt(eff_sub.get("cpu"))} '
+                f'(raw {fmt(res.get("cpu_raw"))}) · RAM {fmt(eff_sub.get("ram"))} '
+                f'(raw {fmt(res.get("ram_raw"))}) · peak linear memory {peak_mib:.1f} MiB.</p>'
+            )
 
         parts.append('<h2>Replays</h2><p class="small muted">The strip under each game '
                      'is the per-frame penalty: empty means the frame matched the '
@@ -625,15 +882,19 @@ def build_play(out, grades_dir):
 
     games = []
     for t in sorted(TESTCASES, key=lambda t: (t["section"] != "replay", t["section"], t["id"])):
+        if t["section"] not in ("replay", "procedural", "mashing"):
+            continue
         rom_src = ROOT / "corpus/roms" / t["rom_name"]
         shutil.copy(rom_src, dst / f'roms/{t["id"]}.nes')
         g = dict(id=t["id"], label=GAME_NAMES.get(t["id"], t["id"]), group=t["section"],
                  frames=t["frames"], blurb=t["description"], rom=f'{BASE}/play/roms/{t["id"]}.nes',
                  replay=None, license=None)
         if t["replay"]:
-            shutil.copy(ROOT / "corpus/replays" / t["replay"], dst / "replays" / t["replay"])
+            replay_dst = dst / "replays" / t["replay"]
+            replay_dst.parent.mkdir(parents=True, exist_ok=True)
+            shutil.copy(ROOT / "corpus/replays" / t["replay"], replay_dst)
             g["replay"] = f'{BASE}/play/replays/{t["replay"]}'
-        if t["rom_name"].startswith("homebrew/"):
+        if t["rom_name"].startswith(("homebrew/", "dev/")):
             lic = rom_src.with_suffix(".LICENSE.txt")
             shutil.copy(lic, dst / "licenses" / lic.name)
             g["license"] = f"{BASE}/play/licenses/{lic.name}"
@@ -650,7 +911,8 @@ def build_play(out, grades_dir):
                        for i in items)
 
     game_opts = (f'<optgroup label="Games (replay section)">{options([g for g in games if g["group"] == "replay"], "nova-the-squirrel-gameplay")}</optgroup>'
-                 f'<optgroup label="Test ROMs (procedural section)">{options([g for g in games if g["group"] != "replay"], "")}</optgroup>')
+                 f'<optgroup label="Test ROMs (procedural section)">{options([g for g in games if g["group"] == "procedural"], "")}</optgroup>'
+                 f'<optgroup label="Random input replays (mashing section)">{options([g for g in games if g["group"] == "mashing"], "")}</optgroup>')
     pad = "".join(f'<button type="button" data-key="{k}">{lbl}</button>'
                   for k, lbl in (("LEFT", "◀"), ("UP", "▲"), ("DOWN", "▼"), ("RIGHT", "▶"),
                                  ("SELECT", "Select"), ("START", "Start"), ("B", "B"), ("A", "A")))

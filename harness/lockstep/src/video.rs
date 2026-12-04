@@ -14,19 +14,15 @@
 //! frame tiles exactly into 32×30 of them, aligned to NES tiles; GBA Eval's
 //! 10×10 would leave a 6-pixel column unscored), no 5-bit quantization.
 
+use crate::palette::{INDEX_TO_LUMA, INDEX_TO_RGBA};
 use crate::{NES_H, NES_PIXELS, NES_W};
 
-/// Project to BT.601 luma. Returns a 256×240 row-major luma buffer in the
-/// range [0, 255].
-fn framebuffer_to_luma(fb: &[u32; NES_PIXELS]) -> Vec<f32> {
-    let mut out = vec![0.0f32; NES_PIXELS];
-    for (i, &px) in fb.iter().enumerate() {
-        let r = (px & 0xFF) as f32;
-        let g = ((px >> 8) & 0xFF) as f32;
-        let b = ((px >> 16) & 0xFF) as f32;
-        out[i] = 0.299 * r + 0.587 * g + 0.114 * b;
-    }
-    out
+#[inline]
+fn px_luma(px: u32) -> f32 {
+    let r = (px & 0xFF) as f32;
+    let g = ((px >> 8) & 0xFF) as f32;
+    let b = ((px >> 16) & 0xFF) as f32;
+    0.299 * r + 0.587 * g + 0.114 * b
 }
 
 /// Per-block perceptual floor for `ssim_floored`. Block defects
@@ -38,15 +34,15 @@ pub const SSIM_FLOORED_PERCEPTUAL_FLOOR: f32 = 0.15;
 const SSIM_FLOORED_BLOCK: usize = 8;
 
 /// Classical L·C·S block SSIM with a sub-JND floor, averaged over
-/// all non-overlapping 8×8 blocks of the BT.601 luma produced by
-/// `framebuffer_to_luma`.
+/// all non-overlapping 8×8 blocks of BT.601 luma.
 ///
 /// Aggregation: per block, compute 1 − SSIM_block; contribute it if
 /// ≥ PERCEPTUAL_FLOOR, else zero. Mean over blocks. Result is a
 /// structural defect in [0, 1].
 pub fn ssim_floored(ref_fb: &[u32; NES_PIXELS], cand_fb: &[u32; NES_PIXELS]) -> f32 {
-    let r = framebuffer_to_luma(ref_fb);
-    let c = framebuffer_to_luma(cand_fb);
+    if ref_fb == cand_fb {
+        return 0.0;
+    }
     let w = NES_W;
     let h = NES_H;
     let block = SSIM_FLOORED_BLOCK;
@@ -67,10 +63,11 @@ pub fn ssim_floored(ref_fb: &[u32; NES_PIXELS], cand_fb: &[u32; NES_PIXELS]) -> 
             let mut sxy = 0.0f32;
             let n = (block * block) as f32;
             for dy in 0..block {
+                let row = (y + dy) * w + x;
                 for dx in 0..block {
-                    let i = (y + dy) * w + (x + dx);
-                    let rv = r[i];
-                    let cv = c[i];
+                    let i = row + dx;
+                    let rv = px_luma(ref_fb[i]);
+                    let cv = px_luma(cand_fb[i]);
                     s_r += rv;
                     s_c += cv;
                     ss_r += rv * rv;
@@ -101,6 +98,76 @@ pub fn ssim_floored(ref_fb: &[u32; NES_PIXELS], cand_fb: &[u32; NES_PIXELS]) -> 
     (sum_defect / n_total as f32).clamp(0.0, 1.0)
 }
 
+/// Zero-allocation `ssim_floored` operating directly on 9-bit palette indices.
+/// Bit-identical to `ssim_floored` after mapping through `INDEX_TO_RGBA`.
+pub fn ssim_floored_idx(ref_idx: &[u16; NES_PIXELS], cand_idx: &[u16; NES_PIXELS]) -> f32 {
+    if ref_idx == cand_idx {
+        return 0.0;
+    }
+    let w = NES_W;
+    let h = NES_H;
+    let block = SSIM_FLOORED_BLOCK;
+    let c1 = (0.01 * 255.0f32).powi(2);
+    let c2 = (0.03 * 255.0f32).powi(2);
+    let mut sum_defect = 0.0f32;
+    let mut n_total = 0u32;
+    let mut y = 0;
+    while y + block <= h {
+        let mut x = 0;
+        while x + block <= w {
+            // Fast per-block identity check: identical indices have SSIM = 1.0 (defect = 0.0).
+            let mut same = true;
+            for dy in 0..block {
+                let row = (y + dy) * w + x;
+                if ref_idx[row..row + block] != cand_idx[row..row + block] {
+                    same = false;
+                    break;
+                }
+            }
+            n_total += 1;
+            if !same {
+                let mut s_r = 0.0f32;
+                let mut s_c = 0.0f32;
+                let mut ss_r = 0.0f32;
+                let mut ss_c = 0.0f32;
+                let mut sxy = 0.0f32;
+                let n = (block * block) as f32;
+                for dy in 0..block {
+                    let row = (y + dy) * w + x;
+                    for dx in 0..block {
+                        let i = row + dx;
+                        let rv = INDEX_TO_LUMA[(ref_idx[i] & 0x1FF) as usize];
+                        let cv = INDEX_TO_LUMA[(cand_idx[i] & 0x1FF) as usize];
+                        s_r += rv;
+                        s_c += cv;
+                        ss_r += rv * rv;
+                        ss_c += cv * cv;
+                        sxy += rv * cv;
+                    }
+                }
+                let mu_r = s_r / n;
+                let mu_c = s_c / n;
+                let var_r = (ss_r / n - mu_r * mu_r).max(0.0);
+                let var_c = (ss_c / n - mu_c * mu_c).max(0.0);
+                let cov = sxy / n - mu_r * mu_c;
+                let l = (2.0 * mu_r * mu_c + c1) / (mu_r * mu_r + mu_c * mu_c + c1);
+                let cs = (2.0 * cov + c2) / (var_r + var_c + c2);
+                let block_ssim = (l * cs).clamp(0.0, 1.0);
+                let block_defect = 1.0 - block_ssim;
+                if block_defect >= SSIM_FLOORED_PERCEPTUAL_FLOOR {
+                    sum_defect += block_defect;
+                }
+            }
+            x += block;
+        }
+        y += block;
+    }
+    if n_total == 0 {
+        return 0.0;
+    }
+    (sum_defect / n_total as f32).clamp(0.0, 1.0)
+}
+
 /// Mean per-pixel luma absolute error. Audit-only diagnostic: a
 /// candidate that gets edge structure right but applies a small
 /// systematic luma shift can still score high on `ssim_floored` (the
@@ -111,11 +178,28 @@ pub fn ssim_floored(ref_fb: &[u32; NES_PIXELS], cand_fb: &[u32; NES_PIXELS]) -> 
 /// Runs on the same luma as `ssim_floored`, so both diagnostics speak the
 /// same units.
 pub fn luma_mae(ref_fb: &[u32; NES_PIXELS], cand_fb: &[u32; NES_PIXELS]) -> f32 {
-    let ref_luma = framebuffer_to_luma(ref_fb);
-    let cand_luma = framebuffer_to_luma(cand_fb);
+    if ref_fb == cand_fb {
+        return 0.0;
+    }
     let mut acc = 0.0f32;
     for i in 0..NES_PIXELS {
-        acc += (ref_luma[i] - cand_luma[i]).abs();
+        acc += (px_luma(ref_fb[i]) - px_luma(cand_fb[i])).abs();
+    }
+    acc / NES_PIXELS as f32
+}
+
+/// Zero-allocation `luma_mae` on 9-bit palette indices.
+pub fn luma_mae_idx(ref_idx: &[u16; NES_PIXELS], cand_idx: &[u16; NES_PIXELS]) -> f32 {
+    if ref_idx == cand_idx {
+        return 0.0;
+    }
+    let mut acc = 0.0f32;
+    for i in 0..NES_PIXELS {
+        let r = ref_idx[i];
+        let c = cand_idx[i];
+        if r != c {
+            acc += (INDEX_TO_LUMA[(r & 0x1FF) as usize] - INDEX_TO_LUMA[(c & 0x1FF) as usize]).abs();
+        }
     }
     acc / NES_PIXELS as f32
 }
@@ -126,7 +210,25 @@ pub fn luma_mae(ref_fb: &[u32; NES_PIXELS], cand_fb: &[u32; NES_PIXELS]) -> f32 
 /// collapses τ to the floor even when the motion-frame population is
 /// perfectly well-defined.
 pub fn ref_in_motion(prev: &[u32; NES_PIXELS], curr: &[u32; NES_PIXELS]) -> bool {
+    if prev == curr {
+        return false;
+    }
     (0..NES_PIXELS).any(|i| crate::rgb(prev[i]) != crate::rgb(curr[i]))
+}
+
+/// Index-space equivalent of `ref_in_motion`.
+pub fn ref_in_motion_idx(prev: &[u16; NES_PIXELS], curr: &[u16; NES_PIXELS]) -> bool {
+    if prev == curr {
+        return false;
+    }
+    for i in 0..NES_PIXELS {
+        let a = prev[i];
+        let b = curr[i];
+        if a != b && INDEX_TO_RGBA[(a & 0x1FF) as usize] != INDEX_TO_RGBA[(b & 0x1FF) as usize] {
+            return true;
+        }
+    }
+    false
 }
 
 // ─────────────────────────────────────────────────────────────────────────

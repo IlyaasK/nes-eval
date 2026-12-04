@@ -25,7 +25,7 @@
 //! Forked from GBA Eval, which scored the left channel of a stereo
 //! stream. NES audio is mono, so every buffer here is plain mono i16.
 
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
 
 use rustfft::{num_complex::Complex, Fft, FftPlanner};
 
@@ -90,6 +90,12 @@ pub fn rms(buf: &[i16]) -> f64 {
 
 // ── Log-mel pipeline ────────────────────────────────────────────────────
 
+/// Sparse non-zero slice of one triangular mel filterbank row.
+struct SparseFilter {
+    start: usize,
+    weights: Vec<f64>,
+}
+
 /// Precomputed per-replay analysis bits: FFT plan, Hann window, mel
 /// filterbank. Share one instance across every frame of a single
 /// comparison; building it touches `FftPlanner` which is not free.
@@ -97,10 +103,12 @@ pub struct LogMelContext {
     audio_rate: u32,
     fft: Arc<dyn Fft<f64>>,
     window: Vec<f64>,
-    /// Row-major `[N_MEL][FFT_SIZE/2 + 1]`.
-    filters: Vec<Vec<f64>>,
+    /// Sparse non-zero entries per mel band (mathematically identical to dense).
+    filters: Vec<SparseFilter>,
     hop: usize,
 }
+
+static CACHED_44100: OnceLock<LogMelContext> = OnceLock::new();
 
 impl LogMelContext {
     pub fn new(audio_rate: u32) -> Self {
@@ -121,6 +129,17 @@ impl LogMelContext {
     }
 }
 
+/// Run a closure with a cached `LogMelContext` (cached globally for the ABI's
+/// 44 100 Hz rate so repeated grades never re-run `FftPlanner`).
+fn with_ctx<R>(audio_rate: u32, f: impl FnOnce(&LogMelContext) -> R) -> R {
+    if audio_rate == 44_100 {
+        f(CACHED_44100.get_or_init(|| LogMelContext::new(44_100)))
+    } else {
+        let ctx = LogMelContext::new(audio_rate);
+        f(&ctx)
+    }
+}
+
 /// One analysis frame's log-mel vector.
 pub type LogMelFrame = [f64; LOGMEL_N_MEL];
 
@@ -138,7 +157,7 @@ fn hann_window(n: usize) -> Vec<f64> {
         .collect()
 }
 
-fn mel_filterbank(audio_rate: u32) -> Vec<Vec<f64>> {
+fn mel_filterbank(audio_rate: u32) -> Vec<SparseFilter> {
     let n_bins = LOGMEL_FFT_SIZE / 2 + 1;
     let fmax = (audio_rate as f64 / 2.0).min(LOGMEL_F_MAX_CAP);
     let mel_min = hz_to_mel(LOGMEL_F_MIN);
@@ -154,7 +173,8 @@ fn mel_filterbank(audio_rate: u32) -> Vec<Vec<f64>> {
         let lo = boundaries[f];
         let mid = boundaries[f + 1];
         let hi = boundaries[f + 2];
-        let mut row = vec![0.0; n_bins];
+        let mut start = None;
+        let mut weights = Vec::new();
         for k in 0..n_bins {
             let kf = k as f64;
             let w = if kf <= lo || kf >= hi {
@@ -164,46 +184,63 @@ fn mel_filterbank(audio_rate: u32) -> Vec<Vec<f64>> {
             } else {
                 (hi - kf) / (hi - mid).max(1e-9)
             };
-            row[k] = w;
+            if w != 0.0 {
+                if start.is_none() {
+                    start = Some(k);
+                }
+                weights.push(w);
+            }
         }
-        filters.push(row);
+        filters.push(SparseFilter {
+            start: start.unwrap_or(0),
+            weights,
+        });
     }
     filters
 }
 
-fn compute_logmel_one(
+fn compute_logmel_one_i16(
     ctx: &LogMelContext,
-    window: &[f64],
-    buf: &mut Vec<Complex<f64>>,
+    window: &[i16],
+    buf: &mut [Complex<f64>],
+    scratch: &mut [Complex<f64>],
+    power: &mut [f64; LOGMEL_FFT_SIZE / 2 + 1],
 ) -> LogMelFrame {
-    buf.clear();
-    buf.resize(LOGMEL_FFT_SIZE, Complex { re: 0.0, im: 0.0 });
     let n = window.len().min(LOGMEL_FFT_SIZE);
     for i in 0..n {
         buf[i] = Complex {
-            re: window[i] * ctx.window[i],
+            re: f64::from(window[i]) * ctx.window[i],
             im: 0.0,
         };
     }
-    ctx.fft.process(buf);
-    let n_bins = LOGMEL_FFT_SIZE / 2 + 1;
+    for c in &mut buf[n..LOGMEL_FFT_SIZE] {
+        *c = Complex { re: 0.0, im: 0.0 };
+    }
+    ctx.fft.process_with_scratch(buf, scratch);
+    for (p, c) in power.iter_mut().zip(buf.iter()) {
+        *p = c.norm_sqr();
+    }
     let mut out = [0.0f64; LOGMEL_N_MEL];
-    for (i, row) in ctx.filters.iter().enumerate() {
+    for (i, flt) in ctx.filters.iter().enumerate() {
         let mut e = 0.0;
-        for (k, &w) in row.iter().enumerate().take(n_bins) {
-            e += w * buf[k].norm_sqr();
+        let pslice = &power[flt.start..flt.start + flt.weights.len()];
+        for (&w, &p) in flt.weights.iter().zip(pslice.iter()) {
+            e += w * p;
         }
         out[i] = (e + LOGMEL_EPS).ln();
     }
     out
 }
 
-/// Per-frame RMS of an f64 sample slice.
-fn rms_slice(slice: &[f64]) -> f64 {
+/// Per-frame RMS of an i16 sample slice (same f64 math as before).
+fn rms_i16_slice(slice: &[i16]) -> f64 {
     if slice.is_empty() {
         return 0.0;
     }
-    let s: f64 = slice.iter().map(|x| x * x).sum();
+    let s: f64 = slice.iter().map(|&x| {
+        let xf = f64::from(x);
+        xf * xf
+    }).sum();
     (s / slice.len() as f64).sqrt()
 }
 
@@ -233,26 +270,26 @@ pub fn log_mel_spectrogram(
     ctx: &LogMelContext,
     mono_i16: &[i16],
 ) -> (Vec<LogMelFrame>, Vec<FrameFlags>) {
-    let samples: Vec<f64> = mono_i16.iter().map(|&s| f64::from(s)).collect();
-
     let hop = ctx.hop;
     let win = LOGMEL_FFT_SIZE;
-    if samples.len() < win {
+    if mono_i16.len() < win {
         return (Vec::new(), Vec::new());
     }
-    let n_frames = 1 + (samples.len() - win) / hop;
+    let n_frames = 1 + (mono_i16.len() - win) / hop;
     let mut spec = Vec::with_capacity(n_frames);
     let mut flags = Vec::with_capacity(n_frames);
-    let mut fft_buf: Vec<Complex<f64>> = Vec::with_capacity(win);
+    let mut fft_buf = vec![Complex { re: 0.0, im: 0.0 }; win];
+    let mut fft_scratch = vec![Complex { re: 0.0, im: 0.0 }; ctx.fft.get_inplace_scratch_len()];
+    let mut power = [0.0f64; LOGMEL_FFT_SIZE / 2 + 1];
     for f in 0..n_frames {
         let start = f * hop;
-        let slice = &samples[start..start + win];
-        let rms = rms_slice(slice);
+        let slice = &mono_i16[start..start + win];
+        let rms = rms_i16_slice(slice);
         flags.push(FrameFlags {
             silent: rms < LOGMEL_SILENCE_RMS,
             null: rms < LOGMEL_NULL_RMS,
         });
-        spec.push(compute_logmel_one(ctx, slice, &mut fft_buf));
+        spec.push(compute_logmel_one_i16(ctx, slice, &mut fft_buf, &mut fft_scratch, &mut power));
     }
     (spec, flags)
 }
@@ -370,18 +407,37 @@ pub fn score_logmel_detailed(
     audio_rate: u32,
     tau: f64,
 ) -> Option<AudioScore> {
-    let ctx = LogMelContext::new(audio_rate);
-    let (ref_spec, ref_flags) = log_mel_spectrogram(&ctx, ref_buf);
+    with_ctx(audio_rate, |ctx| {
+        let (ref_spec, ref_flags) = log_mel_spectrogram(ctx, ref_buf);
+        score_logmel_with_ref_spec_ctx(ctx, &ref_spec, &ref_flags, cand_buf, tau)
+    })
+}
+
+/// Score candidate audio against a precomputed reference spectrogram (cached in
+/// `.refcache` v2), avoiding re-running the reference FFT pass on every grade.
+pub fn score_logmel_from_ref_spec(
+    ref_spec: &[LogMelFrame],
+    ref_flags: &[FrameFlags],
+    cand_buf: &[i16],
+    audio_rate: u32,
+    tau: f64,
+) -> Option<AudioScore> {
+    with_ctx(audio_rate, |ctx| {
+        score_logmel_with_ref_spec_ctx(ctx, ref_spec, ref_flags, cand_buf, tau)
+    })
+}
+
+fn score_logmel_with_ref_spec_ctx(
+    ctx: &LogMelContext,
+    ref_spec: &[LogMelFrame],
+    ref_flags: &[FrameFlags],
+    cand_buf: &[i16],
+    tau: f64,
+) -> Option<AudioScore> {
     if ref_spec.is_empty() || ref_flags.iter().all(|f| f.silent) {
         return None;
     }
-    let (cand_spec, cand_flags) = log_mel_spectrogram(&ctx, cand_buf);
-    // If the candidate produced fewer analysis frames (ran short), or
-    // any frame is truly null (~zero i16 RMS), the log-mel vector is
-    // pure floor — no spectral shape to compare. Those frames take a
-    // hard 0 via the null check below; floor_frame is still used so
-    // missing cand frames line up positionally, but its l1_diff result
-    // is never consulted for null cases.
+    let (cand_spec, cand_flags) = log_mel_spectrogram(ctx, cand_buf);
     let floor_frame: LogMelFrame = [LOGMEL_EPS.ln(); LOGMEL_N_MEL];
 
     let n = ref_spec.len();
@@ -395,11 +451,6 @@ pub fn score_logmel_detailed(
             per_frame.push(None);
             continue;
         }
-        // Hard-0 when exactly one side produced no signal at all. CMN
-        // is a shape comparison and there is no shape in a null frame;
-        // short-circuit so silence-vs-loud reads as the miss it is.
-        // "quiet but non-null" (cand at −60 dB with real content) takes
-        // the CMN path — that's the whole point of CMN.
         if rf.null != cf.null {
             per_frame.push(Some(0.0));
             count += 1;
@@ -419,10 +470,56 @@ pub fn score_logmel_detailed(
     }
 }
 
+/// Precompute spectrogram, flags, and threshold τ for a reference track in one pass.
+pub fn precompute_reference_audio(
+    ref_buf: &[i16],
+    audio_rate: u32,
+) -> (Vec<LogMelFrame>, Vec<FrameFlags>, f64) {
+    with_ctx(audio_rate, |ctx| {
+        let (spec, flags) = log_mel_spectrogram(ctx, ref_buf);
+        let tau = audio_threshold(&spec, &flags);
+        (spec, flags, tau)
+    })
+}
+
 /// Convenience: build context + spectrogram + τ in one call, for
 /// callers (e.g. refcache precompute) that only have the reference.
 pub fn derive_threshold(ref_buf: &[i16], audio_rate: u32) -> f64 {
-    let ctx = LogMelContext::new(audio_rate);
-    let (spec, flags) = log_mel_spectrogram(&ctx, ref_buf);
-    audio_threshold(&spec, &flags)
+    with_ctx(audio_rate, |ctx| {
+        let (spec, flags) = log_mel_spectrogram(ctx, ref_buf);
+        audio_threshold(&spec, &flags)
+    })
+}
+
+/// Smooth gain-fidelity multiplier derived from per-frame `cand_rms / ref_rms`
+/// ratios on non-silent reference frames.
+///
+/// CMN in log-mel scoring is intentionally tolerant of legitimate NES mixer
+/// gain differences across emulators, so ratios in `[0.25, 4.0]` (±12 dB) get
+/// full credit (`1.0`). Extreme whisper/gain-hack outputs (`ratio < 0.02`, e.g.
+/// a constant ±3 wave or 0.001x attenuated stream) drop smoothly to `0.0`.
+pub fn loudness_gate_multiplier(rms_ratios: &[Option<f32>]) -> f64 {
+    let mut active: Vec<f64> = rms_ratios
+        .iter()
+        .filter_map(|opt| opt.map(f64::from))
+        .filter(|v| v.is_finite())
+        .collect();
+    if active.is_empty() {
+        return 1.0;
+    }
+    active.sort_by(|a, b| a.partial_cmp(b).unwrap_or(std::cmp::Ordering::Equal));
+    let med = active[active.len() / 2];
+    if med <= 0.02 {
+        return 0.0;
+    }
+    if med < 0.25 {
+        return ((med - 0.02) / (0.25 - 0.02)).clamp(0.0, 1.0);
+    }
+    if med <= 4.0 {
+        return 1.0;
+    }
+    if med >= 20.0 {
+        return 0.0;
+    }
+    ((20.0 - med) / (20.0 - 4.0)).clamp(0.0, 1.0)
 }

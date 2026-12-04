@@ -45,6 +45,7 @@ REBUILD=0
 WASM=""
 NAME=""
 REFERENCE=""
+EXTRA_GRADER_ARGS=()
 IMAGE="nes-eval-grader"
 WASM_IN_CONTAINER="/task/target/wasm32-unknown-unknown/release/nes_emu.wasm"
 
@@ -55,6 +56,10 @@ while [ $# -gt 0 ]; do
         --from-container) FROM_CONTAINER=1; shift ;;
         --rebuild)        REBUILD=1; shift ;;
         --reference)      REFERENCE="$2"; shift 2 ;;
+        --quick|--no-artifacts|--emit-video)
+            EXTRA_GRADER_ARGS+=("$1"); shift ;;
+        --section|--filter|--max-frames)
+            EXTRA_GRADER_ARGS+=("$1" "$2"); shift 2 ;;
         -h|--help)
             sed -n '2,20p' "$0" | sed 's/^# \{0,1\}//'
             exit 0 ;;
@@ -130,14 +135,16 @@ if [ "$MODE" = "docker" ]; then
     else
         echo "── Grading $WASM (docker) → $OUT ──"
     fi
-    docker run --rm --user "$(id -u):$(id -g)" \
+    docker run --rm --network none --cap-drop ALL --security-opt no-new-privileges \
+        --memory 8g --pids-limit 512 \
+        --user "$(id -u):$(id -g)" \
         ${RAYON_NUM_THREADS:+-e RAYON_NUM_THREADS="$RAYON_NUM_THREADS"} \
         -v "$REPO":/repo:ro \
         -v "$REPO/corpus/reference-cache":/repo/corpus/reference-cache \
         -v "$WASM_DIR":/wasm:ro \
         "${REF_MOUNTS[@]}" \
         -v "$OUT":/out \
-        "$IMAGE" "${REF_ARGS[@]}" /wasm/"$WASM_NAME" corpus/ /out
+        "$IMAGE" "${REF_ARGS[@]}" "${EXTRA_GRADER_ARGS[@]}" /wasm/"$WASM_NAME" corpus/ /out
 
 else
     if [ "$REBUILD" -eq 1 ] || [ ! -x target/release/grader ]; then
@@ -153,7 +160,7 @@ else
     else
         echo "── Grading $WASM (native) → $OUT ──"
     fi
-    target/release/grader "${REF_FLAG[@]}" "$WASM_ABS" corpus/ "$OUT"
+    target/release/grader "${REF_FLAG[@]}" "${EXTRA_GRADER_ARGS[@]}" "$WASM_ABS" corpus/ "$OUT"
 fi
 
 # ── Summary ─────────────────────────────────────────────────────────

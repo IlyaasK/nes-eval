@@ -11,3 +11,4 @@ rustynes-core = { path = "third_party/RustyNES/crates/rustynes-core", default-fe
 
 [profile.release]
 debug = false
+lto = "thin"

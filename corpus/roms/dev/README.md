@@ -1,6 +1,6 @@
 # Development ROMs
 
-Example ROMs for use while developing and debugging the emulator. **These ROMs are for development only and are not part of the graded corpus.** Each file is redistributed under the license named next to it; the full provenance (source repository, pinned revision, download URL, sha256) and verbatim license text is in the matching `*.LICENSE.txt` file (games) or `test/LICENSE.txt` (test ROMs).
+Example ROMs for developing and debugging the emulator. The development test ROMs are not graded. The development games also appear in the mashing section with input sequences not supplied in the task. Each file is redistributed under the license named next to it; the full provenance (source repository, pinned revision, download URL, sha256) and verbatim license text is in the matching `*.LICENSE.txt` file (games) or `test/LICENSE.txt` (test ROMs).
 
 ## Games
 

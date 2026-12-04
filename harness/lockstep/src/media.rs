@@ -40,6 +40,29 @@ pub fn write_png(path: &Path, fb: &[u32; NES_PIXELS]) -> io::Result<()> {
     let mut encoder = png::Encoder::new(writer, NES_W as u32, NES_H as u32);
     encoder.set_color(png::ColorType::Rgba);
     encoder.set_depth(png::BitDepth::Eight);
+    encoder.set_compression(png::Compression::Fast);
+    encoder
+        .write_header()
+        .and_then(|mut w| w.write_image_data(&rgba))
+        .map_err(|e| io::Error::other(format!("png encode {}: {e}", path.display())))
+}
+
+/// Write a palette-index framebuffer directly to `path` as an RGBA PNG.
+pub fn write_png_idx(path: &Path, idx: &[u16; NES_PIXELS]) -> io::Result<()> {
+    let mut rgba = vec![0u8; NES_PIXELS * 4];
+    for (i, &p) in idx.iter().enumerate() {
+        let px = crate::palette::index_to_rgba(p);
+        rgba[i * 4] = (px & 0xFF) as u8;
+        rgba[i * 4 + 1] = ((px >> 8) & 0xFF) as u8;
+        rgba[i * 4 + 2] = ((px >> 16) & 0xFF) as u8;
+        rgba[i * 4 + 3] = 255;
+    }
+    let file = std::fs::File::create(path)?;
+    let writer = std::io::BufWriter::new(file);
+    let mut encoder = png::Encoder::new(writer, NES_W as u32, NES_H as u32);
+    encoder.set_color(png::ColorType::Rgba);
+    encoder.set_depth(png::BitDepth::Eight);
+    encoder.set_compression(png::Compression::Fast);
     encoder
         .write_header()
         .and_then(|mut w| w.write_image_data(&rgba))
@@ -64,6 +87,45 @@ pub fn write_wav_capped(
     max_bytes: usize,
 ) -> io::Result<()> {
     write_wav_impl(path, pcm, rate, Some(max_bytes))
+}
+
+/// Cap-aware WAV writer taking raw little-endian 16-bit mono PCM bytes directly.
+pub fn write_wav_le_bytes_capped(
+    path: &Path,
+    pcm_le: &[u8],
+    rate: u32,
+    max_bytes: usize,
+) -> io::Result<()> {
+    if pcm_le.is_empty() {
+        return Ok(());
+    }
+    let max_pcm_bytes = (max_bytes.saturating_sub(44)) & !1;
+    let slice = if pcm_le.len() > max_pcm_bytes {
+        &pcm_le[..max_pcm_bytes]
+    } else {
+        pcm_le
+    };
+    let channels: u16 = 1;
+    let byte_rate = rate * channels as u32 * 2;
+    let block_align = channels * 2;
+    let data_bytes = slice.len() as u32;
+
+    let mut buf = Vec::with_capacity(44 + slice.len());
+    buf.extend_from_slice(b"RIFF");
+    buf.extend_from_slice(&(36 + data_bytes).to_le_bytes());
+    buf.extend_from_slice(b"WAVE");
+    buf.extend_from_slice(b"fmt ");
+    buf.extend_from_slice(&16u32.to_le_bytes());
+    buf.extend_from_slice(&1u16.to_le_bytes());
+    buf.extend_from_slice(&channels.to_le_bytes());
+    buf.extend_from_slice(&rate.to_le_bytes());
+    buf.extend_from_slice(&byte_rate.to_le_bytes());
+    buf.extend_from_slice(&block_align.to_le_bytes());
+    buf.extend_from_slice(&16u16.to_le_bytes());
+    buf.extend_from_slice(b"data");
+    buf.extend_from_slice(&data_bytes.to_le_bytes());
+    buf.extend_from_slice(slice);
+    std::fs::write(path, &buf)
 }
 
 fn write_wav_impl(
@@ -113,6 +175,15 @@ fn write_wav_impl(
     buf.extend_from_slice(&16u16.to_le_bytes()); // bits per sample
     buf.extend_from_slice(b"data");
     buf.extend_from_slice(&data_bytes.to_le_bytes());
+    #[cfg(target_endian = "little")]
+    {
+        // SAFETY: `i16` has no padding bytes and target is little-endian.
+        let bytes = unsafe {
+            std::slice::from_raw_parts(pcm.as_ptr().cast::<u8>(), std::mem::size_of_val(pcm))
+        };
+        buf.extend_from_slice(bytes);
+    }
+    #[cfg(not(target_endian = "little"))]
     for &s in pcm {
         buf.extend_from_slice(&s.to_le_bytes());
     }

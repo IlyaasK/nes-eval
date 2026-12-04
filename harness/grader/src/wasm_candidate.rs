@@ -1,92 +1,62 @@
 //! Load an arbitrary wasm module conforming to spec/ABI.md and drive it
 //! through the `Reference` trait. Uses wasmtime so a `run_frame()` that
-//! infinite-loops traps cleanly via the per-call fuel budget.
+//! infinite-loops traps cleanly via the per-call fuel budget (or epoch
+//! interruption when running in fast non-fuel mode, falling back to fuel
+//! mode on timeout for determinism).
 //!
-//! ## The emscripten import problem
+//! ## CompiledWasm sharing
 //!
-//! Emscripten-built modules import a pile of `env::*` and
-//! `wasi_snapshot_preview1::*` functions even when the C code doesn't
-//! use them — emscripten's libc startup touches malloc, stdio, mmap,
-//! etc. We stub them all to traps. If a candidate actually CALLS one
-//! (say, `printf`), it traps, we catch it, record the failure. The
-//! ABI says "no file I/O after load_rom"; this enforces it.
-//!
-//! Exception: `emscripten_notify_memory_growth` gets a real no-op stub
-//! since memory growth is allowed (ALLOW_MEMORY_GROWTH=1).
-//!
-//! ## Memory layout
-//!
-//! The ABI's exported pointers (`emu_framebuffer()` etc.) are offsets
-//! into wasm linear memory. We hold a `Memory` handle and read through
-//! it. Memory growth invalidates host-side slices — we don't cache
-//! them, we re-derive on every `run_frame()` call.
-//!
-//! ## Determinism
-//!
-//! Wasm execution is deterministic except for the bit patterns of NaNs,
-//! which may differ between hosts. NaN canonicalization is on, so a
-//! reference cache generated on one machine matches a candidate run on
-//! another. Clock and RNG imports return zeros; every other import traps.
+//! Cranelift compilation of a wasm module is expensive; `CompiledWasm`
+//! compiles the module and wires all import stubs once, and every parallel
+//! testcase worker instantiates from that shared `CompiledWasm`.
+
+use std::sync::Arc;
 
 use anyhow::{anyhow, bail, Context, Result};
-use wasmtime::{Engine, Instance, Linker, Memory, Module, Store, TypedFunc};
+use wasmtime::{
+    Engine, Instance, Linker, Memory, Module, Store, StoreLimits, StoreLimitsBuilder, TypedFunc,
+};
 
 use lockstep::palette::index_to_rgba;
 use lockstep::{Reference, NES_PIXELS};
 
 const MAX_ROM: usize = 8 * 1024 * 1024;
+/// Hard per-instance linear-memory cap (256 MiB) preventing `memory.grow` OOM DoS.
+const MAX_LINEAR_MEMORY_BYTES: usize = 256 * 1024 * 1024;
+/// Hard per-instance table element cap.
+const MAX_TABLE_ELEMENTS: usize = 10_000;
+/// Hard per-frame audio drain cap (~5.5x normal 735 samples/frame at 44.1 kHz)
+/// preventing a malicious `emu_audio_samples()` from allocating gigabytes on the host.
+const MAX_AUDIO_SAMPLES_PER_FRAME: usize = 4096;
+/// Required audio sample rate per `spec/ABI.md`.
+const REQUIRED_AUDIO_RATE_HZ: u32 = 44_100;
 
-// Fuel budgets come from grader.yaml via GraderConfig — see main.rs
-// for defaults. load_rom needs a huge budget because it scans the
-// full ROM for save strings + runs init.
+/// Per-frame deadline in epoch ticks (each tick = 100 ms → 5 seconds) when
+/// running without instruction-level fuel metering. If hit, the grader re-runs
+/// that testcase in exact fuel-metered mode so traps remain deterministic.
+const EPOCH_DEADLINE_FRAME: u64 = 50;
+const EPOCH_DEADLINE_LOAD_ROM: u64 = 300;
 
-pub struct WasmCandidate {
-    label: String,
-    store: Store<()>,
-    memory: Memory,
-
-    // Cached export handles. Resolved once at init; calling is cheap.
-    // The ABI uses i32 for sizes/returns — wasm32 has no native u32 in
-    // its type system, so even uint32_t parameters surface as i32.
-    rom_buf_ptr: u32,
-    fb_ptr: u32,
-    f_load_rom: TypedFunc<i32, i32>,
-    f_set_keys: TypedFunc<i32, ()>,
-    f_run_frame: TypedFunc<(), ()>,
-    f_framebuffer: TypedFunc<(), i32>,
-    f_audio_buffer: TypedFunc<(), i32>,
-    f_audio_samples: TypedFunc<(), i32>,
-    cached_audio_rate: u32,
-    /// Candidate's self-declared boot-frame cost (from the optional
-    /// `emu_boot_frames()` export; default 0).
-    cached_boot_frames: u32,
-
-    // Owned framebuffer copies; wasmtime's Memory borrows the store.
-    idx_local: Box<[u16; NES_PIXELS]>,
-    fb_local: Box<[u32; NES_PIXELS]>,
-
-    fuel_per_frame: u64,
-    fuel_load_rom: u64,
+/// Pre-compiled wasm module + import linker shared across all parallel workers.
+pub struct CompiledWasm {
+    engine: Engine,
+    module: Module,
+    linker: Linker<StoreLimits>,
+    consume_fuel: bool,
 }
 
-impl WasmCandidate {
-    pub fn new(wasm_bytes: &[u8], label: String, fuel_per_frame: u64, fuel_load_rom: u64) -> Result<Self> {
-        // 0 is almost certainly a yaml typo (`fuel_per_frame:` with no
-        // value parses as 0). Silently falling back to defaults masks
-        // the config mistake until grading produces wrong results.
-        if fuel_per_frame == 0 {
-            bail!("grader config: fuel_per_frame must be > 0 (got 0 — typo in grader.yaml?)");
-        }
-        if fuel_load_rom == 0 {
-            bail!("grader config: fuel_load_rom must be > 0 (got 0 — typo in grader.yaml?)");
-        }
-        // Fuel needs config. NaN canonicalization and deterministic relaxed
-        // SIMD keep a candidate's float results identical on every host
-        // (relaxed SIMD instructions otherwise follow the host CPU's native
-        // behaviour). Everything else is default — cranelift, no parallel
-        // compilation (single module, doesn't help).
+impl CompiledWasm {
+    /// Compile `wasm_bytes` once with deterministic NaN canonicalization and
+    /// deterministic relaxed SIMD.
+    ///
+    /// - `consume_fuel = true`: exact deterministic fuel metering per call.
+    /// - `consume_fuel = false`: no per-block fuel counter overhead; uses
+    ///   `epoch_interruption` as a hang guard (caller must advance `engine()`
+    ///   periodically and fall back to fuel mode if `epoch_trapped()` is set).
+    pub fn compile(wasm_bytes: &[u8], consume_fuel: bool) -> Result<Arc<Self>> {
         let mut config = wasmtime::Config::new();
-        config.consume_fuel(true);
+        config.consume_fuel(consume_fuel);
+        config.epoch_interruption(!consume_fuel);
         config.cranelift_nan_canonicalization(true);
         config.relaxed_simd_deterministic(true);
         let engine = Engine::new(&config)?;
@@ -94,71 +64,55 @@ impl WasmCandidate {
         let module = Module::new(&engine, wasm_bytes)
             .context("compiling candidate wasm — invalid module?")?;
 
-        let mut store = Store::new(&engine, ());
-        store.set_fuel(fuel_per_frame).context("initial fuel")?;
-
-        // ─── Stub every import to a trap ─────────────────────────────────
-        // We don't know what emscripten will ask for (it varies by version
-        // and by which libc paths got DCE'd). So: walk the module's import
-        // list, generate a trap stub matching each signature.
         let mut linker = Linker::new(&engine);
-
         for import in module.imports() {
             let module_name = import.module();
             let field_name = import.name();
 
             match import.ty() {
                 wasmtime::ExternType::Func(fty) => {
-                    // Memory growth notification: real no-op. Emscripten
-                    // calls this after every memory.grow so JS can
-                    // re-derive HEAP* views. We don't have JS views.
                     if field_name == "emscripten_notify_memory_growth" {
                         linker.func_wrap(module_name, field_name, |_: i32| {})?;
                         continue;
                     }
 
-                    // WASI stubs. Emscripten's libc startup pokes at
-                    // WASI for things like std::random_device seeding
-                    // and std::chrono::system_clock::now(). Stub them
-                    // to write zeros and return success so they don't
-                    // affect determinism.
                     if module_name == "wasi_snapshot_preview1" {
                         match field_name {
-                            // random_get(buf, len) — fill with zeros.
                             "random_get" => {
                                 linker.func_wrap(
-                                    module_name, field_name,
-                                    |mut caller: wasmtime::Caller<'_, ()>, ptr: i32, len: i32| -> i32 {
+                                    module_name,
+                                    field_name,
+                                    |mut caller: wasmtime::Caller<'_, StoreLimits>, ptr: i32, len: i32| -> i32 {
                                         zero_fill(&mut caller, ptr, len)
                                     },
                                 )?;
                                 continue;
                             }
-                            // clock_time_get(clock_id, precision, out_ptr) — write 0.
                             "clock_time_get" => {
                                 linker.func_wrap(
-                                    module_name, field_name,
-                                    |mut caller: wasmtime::Caller<'_, ()>, _id: i32, _prec: i64, out: i32| -> i32 {
+                                    module_name,
+                                    field_name,
+                                    |mut caller: wasmtime::Caller<'_, StoreLimits>, _id: i32, _prec: i64, out: i32| -> i32 {
                                         zero_fill(&mut caller, out, 8)
                                     },
                                 )?;
                                 continue;
                             }
-                            // clock_res_get(clock_id, out_ptr) — write 0.
                             "clock_res_get" => {
                                 linker.func_wrap(
-                                    module_name, field_name,
-                                    |mut caller: wasmtime::Caller<'_, ()>, _id: i32, out: i32| -> i32 {
+                                    module_name,
+                                    field_name,
+                                    |mut caller: wasmtime::Caller<'_, StoreLimits>, _id: i32, out: i32| -> i32 {
                                         zero_fill(&mut caller, out, 8)
                                     },
                                 )?;
                                 continue;
                             }
-                            // environ_get / environ_sizes_get — empty env.
                             "environ_sizes_get" => {
                                 linker.func_wrap(
-                                    module_name, field_name,
-                                    |mut caller: wasmtime::Caller<'_, ()>, count_out: i32, size_out: i32| -> i32 {
+                                    module_name,
+                                    field_name,
+                                    |mut caller: wasmtime::Caller<'_, StoreLimits>, count_out: i32, size_out: i32| -> i32 {
                                         zero_fill(&mut caller, count_out, 4);
                                         zero_fill(&mut caller, size_out, 4);
                                         0
@@ -168,22 +122,18 @@ impl WasmCandidate {
                             }
                             "environ_get" => {
                                 linker.func_wrap(
-                                    module_name, field_name,
-                                    |_caller: wasmtime::Caller<'_, ()>, _environ: i32, _buf: i32| -> i32 {
+                                    module_name,
+                                    field_name,
+                                    |_caller: wasmtime::Caller<'_, StoreLimits>, _environ: i32, _buf: i32| -> i32 {
                                         0
                                     },
                                 )?;
                                 continue;
                             }
-                            // proc_exit — hard trap. A candidate should not exit.
                             _ => {}
                         }
                     }
 
-                    // Everything else: trap on call. linker.func_new takes
-                    // a runtime FuncType (we don't know the signature at
-                    // compile time — emscripten's import list varies by
-                    // version and by which libc paths survived DCE).
                     let trap_msg = format!(
                         "candidate called forbidden import: {module_name}::{field_name}"
                     );
@@ -191,17 +141,12 @@ impl WasmCandidate {
                         module_name,
                         field_name,
                         fty.clone(),
-                        move |_caller, _params, _results| {
-                            Err(anyhow!("{trap_msg}").into())
-                        },
+                        move |_caller, _params, _results| Err(anyhow!("{trap_msg}").into()),
                     )?;
                 }
                 wasmtime::ExternType::Memory(_)
                 | wasmtime::ExternType::Table(_)
                 | wasmtime::ExternType::Global(_) => {
-                    // Emscripten with MODULARIZE shouldn't import these
-                    // (it exports its own memory). If a candidate does,
-                    // that's a build misconfiguration — fail loudly.
                     bail!(
                         "candidate imports a non-function: {module_name}::{field_name}. \
                          The ABI requires the module to own its memory \
@@ -211,18 +156,166 @@ impl WasmCandidate {
             }
         }
 
-        let instance = linker.instantiate(&mut store, &module)
+        Ok(Arc::new(Self {
+            engine,
+            module,
+            linker,
+            consume_fuel,
+        }))
+    }
+
+    pub fn engine(&self) -> &Engine {
+        &self.engine
+    }
+}
+
+pub struct WasmCandidate {
+    label: String,
+    store: Store<StoreLimits>,
+    memory: Memory,
+    consume_fuel: bool,
+
+    rom_buf_ptr: u32,
+    fb_ptr: u32,
+    f_load_rom: TypedFunc<i32, i32>,
+    f_set_keys: TypedFunc<i32, ()>,
+    f_run_frame: TypedFunc<(), ()>,
+    f_framebuffer: TypedFunc<(), i32>,
+    f_audio_buffer: TypedFunc<(), i32>,
+    f_audio_samples: TypedFunc<(), i32>,
+    cached_audio_rate: u32,
+    cached_boot_frames: u32,
+
+    idx_local: Box<[u16; NES_PIXELS]>,
+    fb_local: Box<[u32; NES_PIXELS]>,
+
+    fuel_per_frame: u64,
+    fuel_load_rom: u64,
+
+    run_frame_fuel: u64,
+    run_frame_calls: u64,
+    epoch_trapped: bool,
+    last_frame_trapped: bool,
+    idx_dirty: bool,
+}
+
+impl WasmCandidate {
+    /// Fuel used by `emu_run_frame` since the last `load_rom`.
+    pub fn run_frame_fuel(&self) -> u64 {
+        self.run_frame_fuel
+    }
+
+    /// `emu_run_frame` calls since the last `load_rom`.
+    pub fn run_frame_calls(&self) -> u64 {
+        self.run_frame_calls
+    }
+
+    /// Current size of the module's linear memory in bytes. Memory only
+    /// grows, so read after a run this is the peak.
+    pub fn memory_bytes(&self) -> u64 {
+        self.memory.data_size(&self.store) as u64
+    }
+
+    /// True if any call in non-fuel mode hit an epoch timeout (caller should
+    /// re-run this testcase in deterministic fuel-metered mode).
+    pub fn epoch_trapped(&self) -> bool {
+        self.epoch_trapped
+    }
+
+    /// Run a per-frame auxiliary guest export (`emu_set_keys`, `emu_audio_samples`,
+    /// `emu_audio_buffer`) under the same fuel/epoch budget and bill its fuel into
+    /// `self.run_frame_fuel` so candidates cannot dodge CPU metering by moving
+    /// emulation work out of `emu_run_frame()`.
+    fn call_per_frame_metered<T, F>(&mut self, call: F) -> Result<T>
+    where
+        F: FnOnce(&mut Store<StoreLimits>) -> Result<T>,
+    {
+        if self.consume_fuel {
+            self.store.set_fuel(self.fuel_per_frame)?;
+        } else {
+            self.store.set_epoch_deadline(EPOCH_DEADLINE_FRAME);
+        }
+        match call(&mut self.store) {
+            Ok(v) => {
+                if self.consume_fuel {
+                    let left = self.store.get_fuel().unwrap_or(0);
+                    self.run_frame_fuel += self.fuel_per_frame.saturating_sub(left);
+                }
+                Ok(v)
+            }
+            Err(e) => {
+                if self.consume_fuel {
+                    self.run_frame_fuel += self.fuel_per_frame;
+                } else if e.downcast_ref::<wasmtime::Trap>() == Some(&wasmtime::Trap::Interrupt) {
+                    self.epoch_trapped = true;
+                }
+                self.last_frame_trapped = true;
+                Err(e)
+            }
+        }
+    }
+
+    /// Drain audio samples without copying them into a host Vec.
+    pub fn discard_audio(&mut self) -> Result<()> {
+        let f = self.f_audio_samples.clone();
+        self.call_per_frame_metered(|store| f.call(store, ()).context("draining audio"))?;
+        Ok(())
+    }
+
+    /// Convenience constructor compiling `wasm_bytes` with fuel metering enabled
+    /// (used by `oracle` and single-use callers).
+    pub fn new(
+        wasm_bytes: &[u8],
+        label: String,
+        fuel_per_frame: u64,
+        fuel_load_rom: u64,
+    ) -> Result<Self> {
+        let compiled = CompiledWasm::compile(wasm_bytes, true)?;
+        Self::from_compiled(&compiled, label, fuel_per_frame, fuel_load_rom)
+    }
+
+    /// Fast instantiation from a pre-compiled `CompiledWasm`.
+    pub fn from_compiled(
+        compiled: &CompiledWasm,
+        label: String,
+        fuel_per_frame: u64,
+        fuel_load_rom: u64,
+    ) -> Result<Self> {
+        if fuel_per_frame == 0 {
+            bail!("grader config: fuel_per_frame must be > 0 (got 0 — typo in grader.yaml?)");
+        }
+        if fuel_load_rom == 0 {
+            bail!("grader config: fuel_load_rom must be > 0 (got 0 — typo in grader.yaml?)");
+        }
+
+        let consume_fuel = compiled.consume_fuel;
+        let limits = StoreLimitsBuilder::new()
+            .memory_size(MAX_LINEAR_MEMORY_BYTES)
+            .table_elements(MAX_TABLE_ELEMENTS)
+            .build();
+        let mut store = Store::new(&compiled.engine, limits);
+        store.limiter(|s| s);
+        if consume_fuel {
+            store.set_fuel(fuel_per_frame).context("initial fuel")?;
+        } else {
+            store.set_epoch_deadline(EPOCH_DEADLINE_FRAME);
+        }
+
+        let instance = compiled
+            .linker
+            .instantiate(&mut store, &compiled.module)
             .context("instantiating — likely a start-function trap")?;
 
-        // ─── Resolve ABI exports ─────────────────────────────────────────
-        let memory = instance.get_memory(&mut store, "memory")
+        let memory = instance
+            .get_memory(&mut store, "memory")
             .ok_or_else(|| anyhow!("candidate has no exported `memory`"))?;
 
-        // emscripten's _initialize runs static constructors. Without it,
-        // C++ candidates have uninitialized globals. ABI doesn't mandate
-        // it (a Rust candidate won't have one), so optional.
         if let Ok(init_rt) = instance.get_typed_func::<(), ()>(&mut store, "_initialize") {
-            store.set_fuel(fuel_per_frame)?;
+            if consume_fuel {
+                store.set_fuel(fuel_per_frame)?;
+            } else {
+                store.set_epoch_deadline(EPOCH_DEADLINE_FRAME);
+            }
             init_rt.call(&mut store, ()).context("_initialize trapped")?;
         }
 
@@ -233,55 +326,48 @@ impl WasmCandidate {
         let f_run_frame = get_typed::<(), ()>(&instance, &mut store, "emu_run_frame")?;
         let f_framebuffer = get_typed::<(), i32>(&instance, &mut store, "emu_framebuffer")?;
 
-        // emu_reset is required but the grader re-loads instead. Verify existence.
-        if instance.get_func(&mut store, "emu_reset").is_none() {
-            bail!("candidate missing required export: emu_reset");
-        }
+        let _f_reset = get_typed::<(), i32>(&instance, &mut store, "emu_reset")?;
 
-        // Audio exports — resolve handles now, call per-frame in drain_audio.
         let f_audio_buffer = get_typed::<(), i32>(&instance, &mut store, "emu_audio_buffer")?;
         let f_audio_samples = get_typed::<(), i32>(&instance, &mut store, "emu_audio_samples")?;
         let f_audio_rate = get_typed::<(), i32>(&instance, &mut store, "emu_audio_rate")?;
-
-        // Optional boot-frames export. Present on candidates that wrap a
-        // pre-existing emulator with its own warmup cost. Missing → default
-        // 0 per the ABI (a conformant `load_rom()` leaves you at frame 0).
         let f_boot_frames = instance.get_typed_func::<(), i32>(&mut store, "emu_boot_frames").ok();
 
-        // ─── Call init, cache stable pointers ────────────────────────────
-        // emu_init internally calls emu_load_rom(256) as a warmup, so it
-        // needs the full load_rom fuel budget, not just per-frame.
-        store.set_fuel(fuel_load_rom)?;
-        let ok = f_init.call(&mut store, ())
-            .context("emu_init trapped")?;
+        if consume_fuel {
+            store.set_fuel(fuel_load_rom)?;
+        } else {
+            store.set_epoch_deadline(EPOCH_DEADLINE_LOAD_ROM);
+        }
+        let ok = f_init.call(&mut store, ()).context("emu_init trapped")?;
         if ok == 0 {
             bail!("emu_init returned 0 (failure)");
         }
 
-        let rom_buf_ptr = f_rom_buffer.call(&mut store, ())? as u32;
-        let fb_ptr = f_framebuffer.call(&mut store, ())? as u32;
-        let cached_audio_rate = f_audio_rate.call(&mut store, ()).unwrap_or(44_100) as u32;
+        let rom_buf_ptr = f_rom_buffer.call(&mut store, ()).context("emu_rom_buffer trapped")? as u32;
+        let cached_audio_rate = f_audio_rate
+            .call(&mut store, ())
+            .context("emu_audio_rate trapped")? as u32;
+        if cached_audio_rate != REQUIRED_AUDIO_RATE_HZ {
+            bail!(
+                "emu_audio_rate() returned {cached_audio_rate} Hz; ABI requires {REQUIRED_AUDIO_RATE_HZ} Hz"
+            );
+        }
         let cached_boot_frames = match &f_boot_frames {
-            Some(f) => f.call(&mut store, ()).unwrap_or(0).max(0) as u32,
+            Some(f) => f.call(&mut store, ()).unwrap_or(0).clamp(0, 120) as u32,
             None => 0,
         };
 
-        // Sanity: framebuffer must fit in current memory. (rom_buffer we
-        // check at load_rom time, since memory might grow between now
-        // and then.)
-        let mem_size = memory.data_size(&store);
-        let fb_end = fb_ptr as usize + NES_PIXELS * 2;
-        if fb_end > mem_size {
-            bail!(
-                "emu_framebuffer() = {fb_ptr:#x} but memory is only {mem_size} bytes \
-                 (framebuffer would end at {fb_end:#x})"
-            );
-        }
+        // Call `emu_framebuffer()` opportunistically before `emu_load_rom()`, but
+        // do NOT fail instantiation if a candidate lazily allocates its console
+        // inside `emu_load_rom()` (strict pointer & bounds validation happens
+        // immediately after `emu_load_rom()` succeeds).
+        let fb_ptr = f_framebuffer.call(&mut store, ()).map(|p| p as u32).unwrap_or(0);
 
         Ok(Self {
             label,
             store,
             memory,
+            consume_fuel,
             rom_buf_ptr,
             fb_ptr,
             f_load_rom,
@@ -296,6 +382,11 @@ impl WasmCandidate {
             fb_local: Box::new([0u32; NES_PIXELS]),
             fuel_per_frame,
             fuel_load_rom,
+            run_frame_fuel: 0,
+            run_frame_calls: 0,
+            epoch_trapped: false,
+            last_frame_trapped: false,
+            idx_dirty: false,
         })
     }
 
@@ -304,15 +395,16 @@ impl WasmCandidate {
             bail!("ROM too large: {} > {MAX_ROM}", rom.len());
         }
 
-        // Memory may have grown since init — re-check bounds against the
-        // CURRENT size, not a cached one.
         let mem_size = self.memory.data_size(&self.store);
-        let rom_end = self.rom_buf_ptr as usize + rom.len();
+        let Some(rom_end) = (self.rom_buf_ptr as usize).checked_add(rom.len()) else {
+            bail!("emu_rom_buffer() overflow for ROM length {}", rom.len());
+        };
         if rom_end > mem_size {
             bail!(
                 "emu_rom_buffer() = {:#x} but memory is {mem_size} bytes; \
                  writing {} bytes would overflow",
-                self.rom_buf_ptr, rom.len()
+                self.rom_buf_ptr,
+                rom.len()
             );
         }
 
@@ -320,23 +412,127 @@ impl WasmCandidate {
             .write(&mut self.store, self.rom_buf_ptr as usize, rom)
             .context("writing ROM into wasm memory")?;
 
-        self.store.set_fuel(self.fuel_load_rom)?;
-        let ok = self.f_load_rom.call(&mut self.store, rom.len() as i32)
-            .context("emu_load_rom trapped")?;
+        self.epoch_trapped = false;
+        if self.consume_fuel {
+            self.store.set_fuel(self.fuel_load_rom)?;
+        } else {
+            self.store.set_epoch_deadline(EPOCH_DEADLINE_LOAD_ROM);
+        }
+        let ok = match self.f_load_rom.call(&mut self.store, rom.len() as i32) {
+            Ok(v) => v,
+            Err(e) => {
+                if !self.consume_fuel
+                    && e.downcast_ref::<wasmtime::Trap>() == Some(&wasmtime::Trap::Interrupt)
+                {
+                    self.epoch_trapped = true;
+                }
+                return Err(e).context("emu_load_rom trapped");
+            }
+        };
         if ok == 0 {
             bail!("emu_load_rom returned 0 (failure)");
         }
 
-        // Re-query framebuffer pointer — load_rom may recreate the emulator
-        // instance, allocating a new framebuffer at a different address.
-        self.store.set_fuel(self.fuel_per_frame)?;
-        let new_fb = self.f_framebuffer.call(&mut self.store, ())? as u32;
-        if new_fb != self.fb_ptr {
-            eprintln!("[{}] framebuffer moved: {:#x} → {:#x}", self.label, self.fb_ptr, new_fb);
-            self.fb_ptr = new_fb;
+        if self.consume_fuel {
+            self.store.set_fuel(self.fuel_per_frame)?;
+        } else {
+            self.store.set_epoch_deadline(EPOCH_DEADLINE_FRAME);
         }
+        let new_fb = self
+            .f_framebuffer
+            .call(&mut self.store, ())
+            .context("emu_framebuffer trapped after load_rom")? as u32;
+        let mem_size_after = self.memory.data_size(&self.store);
+        let Some(fb_end) = (new_fb as usize).checked_add(NES_PIXELS * 2) else {
+            bail!("emu_framebuffer() = {new_fb:#x} overflows address space");
+        };
+        if fb_end > mem_size_after {
+            bail!(
+                "emu_framebuffer() = {new_fb:#x} but memory is only {mem_size_after} bytes \
+                 (framebuffer would end at {fb_end:#x})"
+            );
+        }
+        self.fb_ptr = new_fb;
+        self.run_frame_fuel = 0;
+        self.run_frame_calls = 0;
+        self.epoch_trapped = false;
+        self.last_frame_trapped = false;
+        self.idx_dirty = false;
 
         Ok(())
+    }
+
+    fn step_guest_frame(&mut self) -> bool {
+        if self.consume_fuel {
+            if self.store.set_fuel(self.fuel_per_frame).is_err() {
+                self.last_frame_trapped = true;
+                return false;
+            }
+        } else {
+            self.store.set_epoch_deadline(EPOCH_DEADLINE_FRAME);
+        }
+
+        let result = self.f_run_frame.call(&mut self.store, ());
+        self.run_frame_calls += 1;
+        if let Err(e) = result {
+            // Bill the full per-frame budget on any trap so a candidate that
+            // immediately executes `unreachable` cannot earn cpu_score = 1.0.
+            if self.consume_fuel {
+                self.run_frame_fuel += self.fuel_per_frame;
+            } else if e.downcast_ref::<wasmtime::Trap>() == Some(&wasmtime::Trap::Interrupt) {
+                self.epoch_trapped = true;
+            }
+            self.last_frame_trapped = true;
+            eprintln!("[{}] run_frame trap: {e}", self.label);
+            return false;
+        }
+        if self.consume_fuel {
+            let left = self.store.get_fuel().unwrap_or(0);
+            self.run_frame_fuel += self.fuel_per_frame.saturating_sub(left);
+        }
+        self.last_frame_trapped = false;
+        true
+    }
+
+    fn copy_indices_from_guest(&mut self, expand_rgba: bool) {
+        let mem = self.memory.data(&self.store);
+        let start = self.fb_ptr as usize;
+        let Some(end) = start.checked_add(NES_PIXELS * 2) else {
+            eprintln!("[{}] framebuffer pointer overflow", self.label);
+            return;
+        };
+        if end > mem.len() {
+            eprintln!("[{}] framebuffer out of bounds after growth", self.label);
+            return;
+        }
+        let src = &mem[start..end];
+        if expand_rgba {
+            for (i, px) in src.chunks_exact(2).enumerate() {
+                let idx = u16::from_le_bytes([px[0], px[1]]) & 0x1FF;
+                self.idx_local[i] = idx;
+                self.fb_local[i] = index_to_rgba(idx);
+            }
+        } else {
+            #[cfg(target_endian = "little")]
+            {
+                // SAFETY: `idx_local` is aligned `[u16; NES_PIXELS]` and `src` is `NES_PIXELS * 2` bytes.
+                let dst_bytes = unsafe {
+                    std::slice::from_raw_parts_mut(
+                        self.idx_local.as_mut_ptr().cast::<u8>(),
+                        NES_PIXELS * 2,
+                    )
+                };
+                dst_bytes.copy_from_slice(src);
+                for v in self.idx_local.iter_mut() {
+                    *v &= 0x1FF;
+                }
+            }
+            #[cfg(not(target_endian = "little"))]
+            for (i, px) in src.chunks_exact(2).enumerate() {
+                self.idx_local[i] = u16::from_le_bytes([px[0], px[1]]) & 0x1FF;
+            }
+        }
+        self.idx_dirty = false;
     }
 }
 
@@ -346,46 +542,65 @@ impl Reference for WasmCandidate {
     }
 
     fn run_frame(&mut self) {
-        // Refuel every frame. set_fuel REPLACES, not adds — we want a
-        // fresh budget each time, not accumulating leftover.
-        if self.store.set_fuel(self.fuel_per_frame).is_err() {
-            return; // store config broken? subsequent frames will be black
+        if self.step_guest_frame() {
+            self.copy_indices_from_guest(true);
         }
+    }
 
-        // Trap (out-of-fuel, unreachable, divide-by-zero, called a stub
-        // import) → leave fb_local at its previous value. The frame will
-        // diverge from the reference and tank the score, which is correct.
-        // We don't propagate the error — `Reference::run_frame` is
-        // infallible by design (lockstep() doesn't want to handle
-        // per-frame errors). One bad frame ≠ abort the testcase.
-        if let Err(e) = self.f_run_frame.call(&mut self.store, ()) {
-            eprintln!("[{}] run_frame trap: {e}", self.label);
-            return;
+    fn run_frame_index_only(&mut self) {
+        if self.step_guest_frame() {
+            self.copy_indices_from_guest(false);
         }
+    }
 
-        // Copy framebuffer out. Memory growth could have happened during
-        // run_frame; data() reflects the current memory.
-        let mem = self.memory.data(&self.store);
-        let start = self.fb_ptr as usize;
-        let end = start + NES_PIXELS * 2;
-        if end > mem.len() {
-            // Shouldn't happen — fb is static and memory only grows. But
-            // a candidate that returns a bogus pointer would hit this.
-            eprintln!("[{}] framebuffer out of bounds after growth", self.label);
-            return;
+    fn run_frame_step_only(&mut self) {
+        if self.step_guest_frame() {
+            self.idx_dirty = true;
         }
-        // u16 little-endian palette indices → masked index + RGBA.
-        for (i, px) in mem[start..end].chunks_exact(2).enumerate() {
-            let idx = u16::from_le_bytes([px[0], px[1]]) & 0x1FF;
-            self.idx_local[i] = idx;
-            self.fb_local[i] = index_to_rgba(idx);
+    }
+
+    fn framebuffer_matches_indices(&self, expected: &[u16; NES_PIXELS]) -> bool {
+        if self.last_frame_trapped {
+            return false;
+        }
+        if !self.idx_dirty {
+            return &*self.idx_local == expected;
+        }
+        #[cfg(target_endian = "little")]
+        {
+            let mem = self.memory.data(&self.store);
+            let start = self.fb_ptr as usize;
+            let Some(end) = start.checked_add(NES_PIXELS * 2) else {
+                return false;
+            };
+            if end > mem.len() {
+                return false;
+            }
+            // SAFETY: `expected` is `[u16; NES_PIXELS]` (no padding, LE).
+            let exp_bytes = unsafe {
+                std::slice::from_raw_parts(expected.as_ptr().cast::<u8>(), NES_PIXELS * 2)
+            };
+            &mem[start..end] == exp_bytes
+        }
+        #[cfg(not(target_endian = "little"))]
+        {
+            false
+        }
+    }
+
+    fn last_frame_trapped(&self) -> bool {
+        self.last_frame_trapped
+    }
+
+    fn materialize_indices(&mut self) {
+        if self.idx_dirty && !self.last_frame_trapped {
+            self.copy_indices_from_guest(false);
         }
     }
 
     fn set_keys(&mut self, keys: u16) {
-        // Don't refuel — set_keys is trivial, if it eats 100M fuel
-        // something is very wrong and we WANT the next run_frame to trap.
-        let _ = self.f_set_keys.call(&mut self.store, keys as i32);
+        let f = self.f_set_keys.clone();
+        let _ = self.call_per_frame_metered(|store| Ok(f.call(store, keys as i32)?));
     }
 
     fn framebuffer(&self) -> &[u32; NES_PIXELS] {
@@ -397,26 +612,55 @@ impl Reference for WasmCandidate {
     }
 
     fn drain_audio(&mut self) -> Vec<i16> {
-        // emu_audio_samples() drains — returns count and resets write head.
-        // Must call AFTER run_frame() and BEFORE next run_frame().
-        let samples = match self.f_audio_samples.call(&mut self.store, ()) {
-            Ok(n) if n > 0 => n as usize,
-            _ => return Vec::new(),
+        let mut out = Vec::new();
+        self.drain_audio_into(&mut out);
+        out
+    }
+
+    fn drain_audio_into(&mut self, out: &mut Vec<i16>) {
+        out.clear();
+        let f_samples = self.f_audio_samples.clone();
+        let samples = match self.call_per_frame_metered(|store| Ok(f_samples.call(store, ())?)) {
+            Ok(n) if n > 0 => (n as usize).min(MAX_AUDIO_SAMPLES_PER_FRAME),
+            _ => return,
         };
-        let ptr = match self.f_audio_buffer.call(&mut self.store, ()) {
-            Ok(p) => p as usize,
-            _ => return Vec::new(),
+        let f_buf = self.f_audio_buffer.clone();
+        let ptr = match self.call_per_frame_metered(|store| Ok(f_buf.call(store, ())?)) {
+            Ok(p) => p as u32 as usize,
+            _ => return,
         };
-        let byte_count = samples * 2; // mono i16
+        let Some(byte_count) = samples.checked_mul(2) else {
+            return;
+        };
+        let Some(end) = ptr.checked_add(byte_count) else {
+            return;
+        };
         let mem = self.memory.data(&self.store);
-        if ptr + byte_count > mem.len() {
-            return Vec::new();
+        if end > mem.len() {
+            return;
         }
-        // Read i16 LE from wasm memory
-        let src = &mem[ptr..ptr + byte_count];
-        src.chunks_exact(2)
-            .map(|c| i16::from_le_bytes([c[0], c[1]]))
-            .collect()
+        let src = &mem[ptr..end];
+        #[cfg(target_endian = "little")]
+        {
+            out.resize(samples, 0);
+            // SAFETY: `out` has `samples * 2` writable bytes and target is little-endian.
+            let dst = unsafe {
+                std::slice::from_raw_parts_mut(out.as_mut_ptr().cast::<u8>(), byte_count)
+            };
+            dst.copy_from_slice(src);
+        }
+        #[cfg(not(target_endian = "little"))]
+        {
+            out.reserve(samples);
+            for c in src.chunks_exact(2) {
+                out.push(i16::from_le_bytes([c[0], c[1]]));
+            }
+        }
+    }
+
+    fn discard_pending_audio(&mut self) {
+        let f = self.f_audio_samples.clone();
+        let _ = self.call_per_frame_metered(|store| Ok(f.call(store, ())?));
     }
 
     fn audio_rate(&self) -> u32 {
@@ -428,13 +672,9 @@ impl Reference for WasmCandidate {
     }
 }
 
-// ─────────────────────────────────────────────────────────────────────────
-// Helpers
-// ─────────────────────────────────────────────────────────────────────────
-
 fn get_typed<P, R>(
     instance: &Instance,
-    store: &mut Store<()>,
+    store: &mut Store<StoreLimits>,
     name: &str,
 ) -> Result<TypedFunc<P, R>>
 where
@@ -446,21 +686,220 @@ where
         .with_context(|| format!("missing or wrong-signature export: `{name}`"))
 }
 
-/// Fill a wasm-memory byte range with zeros. Returns WASI __WASI_ERRNO_SUCCESS
-/// on success, __WASI_ERRNO_INVAL on out-of-bounds. Used to stub random_get,
-/// clock_time_get, and other WASI calls whose only effect (for our purposes)
-/// is to write a fixed-size result buffer.
-fn zero_fill(caller: &mut wasmtime::Caller<'_, ()>, ptr: i32, len: i32) -> i32 {
+fn zero_fill(caller: &mut wasmtime::Caller<'_, StoreLimits>, ptr: i32, len: i32) -> i32 {
     let Some(mem) = caller.get_export("memory").and_then(|e| e.into_memory()) else {
         return 28;
     };
     let data = mem.data_mut(caller);
-    let start = ptr as usize;
-    let end = start.saturating_add(len.max(0) as usize);
+    let start = ptr as u32 as usize;
+    let Some(end) = start.checked_add(len.max(0) as usize) else {
+        return 28;
+    };
     if end <= data.len() {
-        for b in &mut data[start..end] { *b = 0; }
+        for b in &mut data[start..end] {
+            *b = 0;
+        }
         0
     } else {
         28
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn push_u32_leb(out: &mut Vec<u8>, mut v: u32) {
+        loop {
+            let mut b = (v & 0x7F) as u8;
+            v >>= 7;
+            if v != 0 {
+                b |= 0x80;
+            }
+            out.push(b);
+            if v == 0 {
+                break;
+            }
+        }
+    }
+
+    fn push_i32_leb(out: &mut Vec<u8>, mut v: i32) {
+        loop {
+            let b = (v & 0x7F) as u8;
+            v >>= 7;
+            let done = (v == 0 && (b & 0x40) == 0) || (v == -1 && (b & 0x40) != 0);
+            out.push(if done { b } else { b | 0x80 });
+            if done {
+                break;
+            }
+        }
+    }
+
+    fn section(id: u8, payload: &[u8]) -> Vec<u8> {
+        let mut s = vec![id];
+        push_u32_leb(&mut s, payload.len() as u32);
+        s.extend_from_slice(payload);
+        s
+    }
+
+    fn body_i32(val: i32) -> Vec<u8> {
+        let mut b = vec![0x00, 0x41]; // 0 locals, i32.const
+        push_i32_leb(&mut b, val);
+        b.push(0x0B); // end
+        b
+    }
+
+    /// Minimal zero-dependency binary WASM module builder for ABI security tests.
+    fn build_test_wasm(
+        audio_rate: i32,
+        audio_samples: i32,
+        audio_ptr: i32,
+        run_frame_ops: &[u8],
+        lazy_fb_trap_before_load: bool,
+    ) -> Vec<u8> {
+        // Types: 0: ()->i32, 1: (i32)->i32, 2: (i32)->(), 3: ()->()
+        let types = [
+            4u8,
+            0x60, 0, 1, 0x7F,
+            0x60, 1, 0x7F, 1, 0x7F,
+            0x60, 1, 0x7F, 0,
+            0x60, 0, 0,
+        ];
+        // Functions (10): init(0), rom_buf(0), load_rom(1), reset(0), set_keys(2),
+        // run_frame(3), fb(0), aud_buf(0), aud_samples(0), aud_rate(0)
+        let funcs = [10u8, 0, 0, 1, 0, 2, 3, 0, 0, 0, 0];
+        // Memory: min 160 pages (10 MiB)
+        let mut mem = vec![1u8, 0x00];
+        push_u32_leb(&mut mem, 160);
+        // Global 0: (mut i32) = 0 ($loaded)
+        let globals = [1u8, 0x7F, 0x01, 0x41, 0x00, 0x0B];
+        // Exports: memory + 10 functions
+        let exp_names = [
+            ("memory", 0x02u8, 0u32),
+            ("emu_init", 0x00, 0),
+            ("emu_rom_buffer", 0x00, 1),
+            ("emu_load_rom", 0x00, 2),
+            ("emu_reset", 0x00, 3),
+            ("emu_set_keys", 0x00, 4),
+            ("emu_run_frame", 0x00, 5),
+            ("emu_framebuffer", 0x00, 6),
+            ("emu_audio_buffer", 0x00, 7),
+            ("emu_audio_samples", 0x00, 8),
+            ("emu_audio_rate", 0x00, 9),
+        ];
+        let mut exps = Vec::new();
+        push_u32_leb(&mut exps, exp_names.len() as u32);
+        for (name, kind, idx) in exp_names {
+            push_u32_leb(&mut exps, name.len() as u32);
+            exps.extend_from_slice(name.as_bytes());
+            exps.push(kind);
+            push_u32_leb(&mut exps, idx);
+        }
+        // Bodies
+        let load_body = vec![0x00, 0x41, 0x01, 0x24, 0x00, 0x41, 0x01, 0x0B]; // global.set 0 = 1; return 1
+        let set_keys_body = vec![0x00, 0x0B];
+        let mut run_body = vec![0x00];
+        run_body.extend_from_slice(run_frame_ops);
+        run_body.push(0x0B);
+        let fb_body = if lazy_fb_trap_before_load {
+            // if (global.get 0 == 0) { unreachable } else { 8519680 }
+            let mut b = vec![0x00, 0x23, 0x00, 0x45, 0x04, 0x7F, 0x00, 0x05, 0x41];
+            push_i32_leb(&mut b, 8_519_680);
+            b.extend_from_slice(&[0x0B, 0x0B]);
+            b
+        } else {
+            body_i32(8_519_680)
+        };
+        let bodies = [
+            body_i32(1),
+            body_i32(65_536),
+            load_body,
+            body_i32(1),
+            set_keys_body,
+            run_body,
+            fb_body,
+            body_i32(audio_ptr),
+            body_i32(audio_samples),
+            body_i32(audio_rate),
+        ];
+        let mut code = Vec::new();
+        push_u32_leb(&mut code, bodies.len() as u32);
+        for b in bodies {
+            push_u32_leb(&mut code, b.len() as u32);
+            code.extend_from_slice(&b);
+        }
+
+        let mut wasm = vec![0x00, 0x61, 0x73, 0x6D, 0x01, 0x00, 0x00, 0x00];
+        wasm.extend(section(1, &types));
+        wasm.extend(section(3, &funcs));
+        wasm.extend(section(5, &mem));
+        wasm.extend(section(6, &globals));
+        wasm.extend(section(7, &exps));
+        wasm.extend(section(10, &code));
+        wasm
+    }
+
+    #[test]
+    fn negative_audio_buffer_ptr_does_not_panic_host() {
+        let wasm = build_test_wasm(44_100, 735, -1, &[], false);
+        let mut c = WasmCandidate::new(&wasm, "neg-ptr".into(), 50_000_000, 50_000_000).unwrap();
+        c.load_rom(&[0u8; 64]).unwrap();
+        let samples = c.drain_audio();
+        assert!(samples.is_empty(), "negative audio pointer must be safely ignored without panic");
+    }
+
+    #[test]
+    fn huge_audio_samples_is_capped_without_oom() {
+        let wasm = build_test_wasm(44_100, 100_000_000, 65_536, &[], false);
+        let mut c = WasmCandidate::new(&wasm, "huge-aud".into(), 50_000_000, 50_000_000).unwrap();
+        c.load_rom(&[0u8; 64]).unwrap();
+        let samples = c.drain_audio();
+        assert_eq!(samples.len(), MAX_AUDIO_SAMPLES_PER_FRAME);
+    }
+
+    #[test]
+    fn memory_grow_oom_is_blocked_by_store_limits() {
+        // i32.const 65535; memory.grow 0; drop
+        let mut ops = vec![0x41];
+        push_i32_leb(&mut ops, 65_535);
+        ops.extend_from_slice(&[0x40, 0x00, 0x1A]);
+        let wasm = build_test_wasm(44_100, 0, 65_536, &ops, false);
+        let mut c = WasmCandidate::new(&wasm, "oom".into(), 50_000_000, 50_000_000).unwrap();
+        c.load_rom(&[0u8; 64]).unwrap();
+        c.run_frame();
+        assert!(
+            (c.memory_bytes() as usize) <= MAX_LINEAR_MEMORY_BYTES,
+            "memory_bytes {} exceeded StoreLimits cap",
+            c.memory_bytes()
+        );
+    }
+
+    #[test]
+    fn lazy_preload_framebuffer_succeeds_after_load_rom() {
+        let wasm = build_test_wasm(44_100, 0, 65_536, &[], true);
+        let mut c = WasmCandidate::new(&wasm, "lazy-fb".into(), 50_000_000, 50_000_000).unwrap();
+        c.load_rom(&[0u8; 64]).unwrap();
+        c.run_frame();
+        assert!(!c.last_frame_trapped());
+    }
+
+    #[test]
+    fn wrong_audio_rate_is_rejected() {
+        let wasm = build_test_wasm(22_050, 0, 65_536, &[], false);
+        let res = WasmCandidate::new(&wasm, "bad-rate".into(), 50_000_000, 50_000_000);
+        assert!(res.is_err(), "non-44100 Hz emu_audio_rate must be rejected");
+    }
+
+    #[test]
+    fn trap_in_run_frame_marks_trapped_and_bills_full_fuel() {
+        // opcode 0x00 = unreachable
+        let wasm = build_test_wasm(44_100, 0, 65_536, &[0x00], false);
+        let mut c = WasmCandidate::new(&wasm, "trap".into(), 123_456, 50_000_000).unwrap();
+        c.load_rom(&[0u8; 64]).unwrap();
+        c.run_frame();
+        assert!(c.last_frame_trapped());
+        assert_eq!(c.run_frame_fuel(), 123_456);
+        let zeros = [0u16; NES_PIXELS];
+        assert!(!c.framebuffer_matches_indices(&zeros), "trapped frame must never match indices");
     }
 }

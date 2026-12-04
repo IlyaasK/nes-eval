@@ -86,7 +86,7 @@ impl Corpus {
 
         // Validate sections
         for tc in &corpus.testcases {
-            if !["procedural", "replay"].contains(&tc.section.as_str()) {
+            if !["procedural", "replay", "heldout", "mashing"].contains(&tc.section.as_str()) {
                 eprintln!("warning: testcase {} has unknown section '{}'", tc.id, tc.section);
             }
         }
@@ -181,11 +181,45 @@ pub struct Summary {
     /// Per-testcase scores.
     pub per_testcase: BTreeMap<String, TestCaseScore>,
 
-    /// The three grading sections.
+    /// The grading sections (`grader.yaml` `section_weights`).
     pub sections: BTreeMap<String, SectionScore>,
 
     /// Weighted overall. The overall sort key.
     pub overall: f64,
+
+    /// True when graded with a devloop subset/truncation flag (`--section`,
+    /// `--filter`, `--max-frames`, `--quick`). Omitted on full grades.
+    #[serde(skip_serializing_if = "is_false")]
+    pub partial: bool,
+
+    /// CPU and memory use behind the efficiency section.
+    pub resources: Resources,
+}
+
+/// Fuel is wasmtime's instruction-ish counter: deterministic, unlike time.
+#[derive(Debug, Clone, Default, Serialize)]
+pub struct Resources {
+    /// Resource measurements and scores on the efficiency workload.
+    pub per_testcase: BTreeMap<String, ResourceUse>,
+    /// Mean of the CPU and RAM ratios, before the accuracy factor.
+    pub cpu_raw: f64,
+    pub ram_raw: f64,
+    /// Weighted score of the correctness sections, renormalised to sum to 1.
+    /// Applied to both resource scores.
+    pub accuracy: f64,
+    /// Largest linear memory on any testcase, in bytes. RAM scoring uses
+    /// only the paired measurements from the efficiency workload.
+    pub peak_memory_bytes: u64,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct ResourceUse {
+    pub candidate_fuel_per_frame: f64,
+    pub reference_fuel_per_frame: f64,
+    pub candidate_peak_memory_bytes: u64,
+    pub reference_peak_memory_bytes: u64,
+    pub cpu_score: f64,
+    pub ram_score: f64,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -219,6 +253,8 @@ impl Summary {
             per_testcase: BTreeMap::new(),
             sections: BTreeMap::new(),
             overall: 0.0,
+            partial: false,
+            resources: Resources::default(),
         }
     }
 }

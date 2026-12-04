@@ -13,22 +13,26 @@ candidate=${1:-candidates/broken/broken.wasm}
 grader=target/release/grader
 cargo build --release -p grader
 
-work=$(mktemp -d)
+work=$(mktemp -d "${TMPDIR:-/tmp}/nes-determinism.XXXXXXXX")
 trap 'rm -rf "$work"' EXIT
+for run in a b; do
+  dir="$work/corpus-$run"
+  mkdir "$dir"
+  cp corpus/testcases.json corpus/grader.yaml "$dir"
+  ln -s "$PWD/corpus/roms" "$PWD/corpus/replays" "$dir/"
+done
 
 echo "== 1/2 reference cache: generate twice from scratch"
 for run in a b; do
-  rm -rf corpus/reference-cache
-  "$grader" --precompute corpus/ >/dev/null 2>"$work/precompute-$run.log" \
+  "$grader" --precompute "$work/corpus-$run" >/dev/null 2>"$work/precompute-$run.log" \
     || { cat "$work/precompute-$run.log"; exit 1; }
-  cp -r corpus/reference-cache "$work/cache-$run"
 done
-diff -r "$work/cache-a" "$work/cache-b"
-echo "   $(ls "$work/cache-a" | wc -l) cache files byte-identical"
+diff -r "$work/corpus-a/reference-cache" "$work/corpus-b/reference-cache"
+echo "   $(ls "$work/corpus-a/reference-cache" | wc -l) cache files byte-identical"
 
 echo "== 2/2 candidate: grade $candidate twice"
 for run in a b; do
-  "$grader" "$candidate" corpus/ "$work/grade-$run" >/dev/null 2>"$work/grade-$run.log" \
+  "$grader" "$candidate" "$work/corpus-$run" "$work/grade-$run" >/dev/null 2>"$work/grade-$run.log" \
     || { cat "$work/grade-$run.log"; exit 1; }
 done
 diff -r "$work/grade-a" "$work/grade-b"

@@ -50,11 +50,15 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 BIND = (os.environ.get("NES_ORACLE_BIND", "0.0.0.0"), int(os.environ.get("NES_ORACLE_PORT", "8001")))
 ORACLE = "/usr/local/bin/oracle"
 TASK_ROOT = "/task"
-SESSION_ROOT = os.path.join(TASK_ROOT, ".oracle-sessions")
+# Store internal session state privately under /tmp (never in agent-writable /task)
+# to eliminate agent symlink/TOCTOU tampering against replay.txt & captured outputs.
+SESSION_ROOT = os.environ.get("NES_ORACLE_SESSION_ROOT", "/tmp/nes-oracle-sessions")
+STATS_PATH = os.environ.get("NES_ORACLE_STATS_PATH", "/tmp/nes-oracle-stats.json")
 
 MAX_ARGS = 32
 MAX_ARG_LEN = 4096
 MAX_WALL_SECONDS = 600
+MAX_CONCURRENT_ORACLE = int(os.environ.get("NES_ORACLE_MAX_CONCURRENT", "4"))
 
 SESSION_IDLE_TTL = 30 * 60        # 30 min
 MAX_CONCURRENT_SESSIONS = 5       # per token
@@ -99,6 +103,28 @@ _sessions: dict[str, dict] = {}
 _buckets_lock = threading.Lock()
 _buckets: dict[str, tuple[float, float]] = {}  # token → (tokens, last_update)
 
+# Concurrency semaphore preventing 100-process oracle DoS floods
+_exec_sem = threading.BoundedSemaphore(max(1, MAX_CONCURRENT_ORACLE))
+
+# Server-side cumulative oracle telemetry (never relies on agent-writable cwd files)
+_stats_lock = threading.Lock()
+_stats = {"one_shot_calls": 0, "session_calls": 0, "frames_requested": 0}
+
+
+def _record_stats(one_shot: int = 0, session: int = 0, frames: int = 0):
+    with _stats_lock:
+        _stats["one_shot_calls"] += one_shot
+        _stats["session_calls"] += session
+        _stats["frames_requested"] += max(0, frames)
+        snap = dict(_stats)
+    try:
+        tmp = STATS_PATH + ".tmp"
+        with open(tmp, "w", encoding="utf-8") as fh:
+            json.dump(snap, fh)
+        os.replace(tmp, STATS_PATH)
+    except OSError:
+        pass
+
 
 def _rate_check(token: str) -> bool:
     """Token bucket. Returns True if call allowed."""
@@ -124,13 +150,57 @@ def _sanitize_cwd(raw: str) -> str:
     return TASK_ROOT
 
 
-def _paths_inside_task(args: list[str]) -> str | None:
-    for a in args:
-        if not a.startswith("/"):
+_PATH_FLAGS = {"--replay", "--dump-frames", "--dump-final", "--dump-audio", "--rom", "--out"}
+_VALUE_FLAGS = {"--from", "--scale", "--stride", "--every", "--frames", "--budget"}
+
+
+def _paths_inside_task(args: list[str], cwd: str) -> str | None:
+    """Reject any path argument (absolute OR relative) that resolves outside /task.
+    Properly skips values of non-path flags (e.g. `--from 0`) before counting
+    positional arguments so `run --from 0 evil_symlink 1` cannot bypass validation."""
+    next_is_path = False
+    next_is_value = False
+    is_run = len(args) > 0 and args[0] == "run"
+    seen_pos = 0
+    for i, a in enumerate(args):
+        if next_is_value:
+            next_is_value = False
             continue
-        resolved = os.path.realpath(a)
-        if resolved != TASK_ROOT and not resolved.startswith(TASK_ROOT + "/"):
-            return a
+        check = False
+        if next_is_path:
+            check = True
+            next_is_path = False
+        elif a in _PATH_FLAGS:
+            next_is_path = True
+            continue
+        elif a in _VALUE_FLAGS:
+            next_is_value = True
+            continue
+        elif any(a.startswith(f + "=") for f in _PATH_FLAGS):
+            val = a.split("=", 1)[1]
+            p = val if val.startswith("/") else os.path.join(cwd, val)
+            resolved = os.path.realpath(p)
+            if resolved != TASK_ROOT and not resolved.startswith(TASK_ROOT + "/"):
+                return a
+            continue
+        elif any(a.startswith(f + "=") for f in _VALUE_FLAGS):
+            continue
+        elif a.startswith("/") or "/" in a or a == ".." or a.startswith("../"):
+            check = True
+        elif is_run and i > 0 and not a.startswith("-"):
+            seen_pos += 1
+            if seen_pos == 1:  # positional <rom>
+                check = True
+        else:
+            # Also reject any bare symlink inside cwd whose target escapes /task
+            cand = os.path.join(cwd, a)
+            if os.path.islink(cand):
+                check = True
+        if check:
+            p = a if a.startswith("/") else os.path.join(cwd, a)
+            resolved = os.path.realpath(p)
+            if resolved != TASK_ROOT and not resolved.startswith(TASK_ROOT + "/"):
+                return a
     return None
 
 
@@ -334,6 +404,10 @@ class Handler(BaseHTTPRequestHandler):
         if not self._check_token():
             self._reply(401, {"error": "unauthorized"})
             return
+        if self.path == "/stats":
+            with _stats_lock:
+                self._reply(200, dict(_stats))
+            return
         if self._rate_limited():
             self._reply(429, {"error": "rate limit"})
             return
@@ -441,13 +515,22 @@ class Handler(BaseHTTPRequestHandler):
             if not isinstance(a, str) or len(a) > MAX_ARG_LEN:
                 self._reply(400, {"error": "arg type/len"})
                 return
-        bad = _paths_inside_task(args)
+        cwd = _sanitize_cwd(req.get("cwd") or TASK_ROOT)
+        bad = _paths_inside_task(args, cwd)
         if bad is not None:
             self._reply(400, {"error": f"path outside /task: {bad}"})
             return
-        cwd = _sanitize_cwd(req.get("cwd") or TASK_ROOT)
 
         t0 = time.time()
+        est_frames = 0
+        if len(args) >= 3 and args[0] == "run":
+            for a in reversed(args[1:]):
+                if a.isdigit():
+                    est_frames = int(a)
+                    break
+        if not _exec_sem.acquire(timeout=30):
+            self._reply(429, {"error": "oracle busy (too many concurrent requests)"})
+            return
         try:
             proc = subprocess.run(
                 [ORACLE, *args], cwd=cwd,
@@ -459,6 +542,9 @@ class Handler(BaseHTTPRequestHandler):
             out, err, rc = e.stdout or "", (e.stderr or "") + "\noracle: timed out", 124
         except Exception as e:
             out, err, rc = "", f"oracle server error: {e}", 1
+        finally:
+            _exec_sem.release()
+        _record_stats(one_shot=1, frames=est_frames)
         dur = time.time() - t0
         log.info("args=%r cwd=%s rc=%d dur=%.2fs", args[:8], cwd, rc, dur)
         self._reply(200, {
@@ -538,7 +624,7 @@ class Handler(BaseHTTPRequestHandler):
             except ValueError:
                 self._reply(400, {"error": "keys must be a hex string or int"})
                 return
-        if not isinstance(keys, int) or keys < 0 or keys > 0xFF:
+        if isinstance(keys, bool) or not isinstance(keys, int) or keys < 0 or keys > 0xFF:
             self._reply(400, {"error": "keys must be 0..0xFF"})
             return
 
@@ -546,6 +632,9 @@ class Handler(BaseHTTPRequestHandler):
             s = self._owned_session_locked(sid)
             if s is None:
                 self._reply(404, {"error": "session not found"})
+                return
+            if s["busy"]:
+                self._reply(409, {"error": "a run-frame call is already in flight for this session"})
                 return
             if len(s["events"]) >= MAX_EVENTS_PER_SESSION:
                 self._reply(400, {"error": "too many events in session"})
@@ -565,7 +654,7 @@ class Handler(BaseHTTPRequestHandler):
     def _handle_session_run_frame(self, sid: str):
         req = self._read_json() or {}
         count = req.get("count", 1)
-        if not isinstance(count, int) or count < 1 or count > MAX_RUN_COUNT:
+        if isinstance(count, bool) or not isinstance(count, int) or count < 1 or count > MAX_RUN_COUNT:
             self._reply(400, {"error": f"count must be 1..{MAX_RUN_COUNT}"})
             return
         with _sessions_lock:
@@ -576,6 +665,7 @@ class Handler(BaseHTTPRequestHandler):
         if status != 200:
             self._reply(status, {"error": err})
             return
+        _record_stats(session=1, frames=count)
         with _sessions_lock:
             s = _sessions.get(sid)
             if s is None:
@@ -601,12 +691,11 @@ def _reaper_thread():
 
 
 def main():
-    # umask 002 so agent (uid 1000) can read+unlink files services
-    # (uid 5000) wrote — both share group `nes` via setgid on /task.
-    os.umask(0o002)
-    os.makedirs(SESSION_ROOT, exist_ok=True)
+    # Private umask for session scratch in /tmp (agent never needs direct access to session dirs).
+    os.umask(0o077)
+    os.makedirs(SESSION_ROOT, mode=0o700, exist_ok=True)
     try:
-        os.chmod(SESSION_ROOT, 0o2775)
+        os.chmod(SESSION_ROOT, 0o700)
     except OSError:
         pass
     threading.Thread(target=_reaper_thread, daemon=True).start()

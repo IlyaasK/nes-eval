@@ -1,0 +1,20 @@
+[build-system]
+requires = ["setuptools>=68"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "nes-eval-env"
+version = "2.1.0"
+description = "Prime Intellect verifiers v1 / Harbor environment package for NES Eval v2.1 (Nintendo Entertainment System emulator)"
+requires-python = ">=3.11"
+dependencies = []
+
+[project.optional-dependencies]
+verifiers = ["verifiers[harbor]>=1.0.0"]
+
+[project.entry-points."verifiers.environments"]
+nes-eval = "verifiers_env.nes_eval_env:load_environment"
+
+[tool.setuptools]
+packages = ["verifiers_env"]
+package-dir = {"verifiers_env" = "."}
