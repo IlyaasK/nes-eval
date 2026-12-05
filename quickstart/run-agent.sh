@@ -369,13 +369,14 @@ grade_checkpoint() {   # $1 = checkpoint name
     fi
 
     if [ "$have_wasm" -eq 1 ]; then
-        if dc cp "task:$wasm_src" "$cpdir/nes_emu.wasm" >/dev/null 2>&1; then
+        if in_task cat "$wasm_src" > "$cpdir/nes_emu.wasm" 2>/dev/null && [ -s "$cpdir/nes_emu.wasm" ]; then
             "$QS/grade.sh" "${GRADE_MODE[@]}" "$cpdir/nes_emu.wasm" "$RUN/$cp" > "$cpdir/grade.log" 2>&1 || grade_rc=$?
             if [ -f "$cpdir/summary.json" ]; then
                 overall="$(awk -F'[:,]' '/"overall"/ { gsub(/[ }]/, "", $2); print $2; exit }' "$cpdir/summary.json")"
             fi
             log "checkpoint $cp: grade rc=$grade_rc overall=${overall:-n/a} stale_wasm=$stale_wasm"
         else
+            rm -f "$cpdir/nes_emu.wasm"
             log "checkpoint $cp: failed to extract $wasm_src; not graded"
             have_wasm=0
             grade_rc=1
@@ -397,8 +398,11 @@ finish() {
         grade_checkpoint final
     fi
     if in_task git -C /task bundle create /tmp/task.bundle --all >/dev/null 2>&1 \
-        && dc cp task:/tmp/task.bundle "$RUN_DIR/task.bundle" >/dev/null 2>&1; then
+        && in_task cat /tmp/task.bundle > "$RUN_DIR/task.bundle" 2>/dev/null \
+        && [ -s "$RUN_DIR/task.bundle" ]; then
         log "saved git history to $RUN_DIR/task.bundle"
+    else
+        rm -f "$RUN_DIR/task.bundle"
     fi
     {
         printf '{"run": "%s", "status": "%s", "hours": %s, "agent_invocations": %d, "stall_restarts": %d, "fresh_fallbacks": %d, "stall_sleep_s": %d, "backoff_sleep_s": %d, "commits": %d, "checkpoints": [' \
