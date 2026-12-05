@@ -72,7 +72,7 @@ services:
     mem_limit: "4g"
     pids_limit: 256
     tmpfs:
-      - /tmp:size=2g,mode=1700
+      - /tmp:size=2g,mode=1777
     # task starts first so the named volume is populated from the task
     # image (spec/, dev-roms/, TASK.md, initial git repo). Internal oracle
     # session state lives privately in /tmp/nes-oracle-sessions (never in /task).
