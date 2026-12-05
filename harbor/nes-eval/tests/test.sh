@@ -13,7 +13,7 @@
 set -euo pipefail
 
 unset LD_PRELOAD LD_LIBRARY_PATH PYTHONPATH PYTHONSTARTUP BASH_ENV ENV RUSTFLAGS CARGO_ENCODED_RUSTFLAGS
-export PATH="/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin"
+export PATH="/usr/local/cargo/bin:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin"
 
 LOG_DIR="${NES_VERIFIER_LOG_DIR:-/logs/verifier}"
 mkdir -p "$LOG_DIR"
@@ -91,7 +91,12 @@ build_rc = int(sys.argv[3])
 grade_rc = int(sys.argv[4])
 
 reward = 0.0
-payload = {
+numeric_rewards = {
+    "reward": 0.0,
+    "overall": 0.0,
+    "valid": 0,
+}
+details = {
     "status": "invalid",
     "build_rc": build_rc,
     "grade_rc": grade_rc,
@@ -107,7 +112,15 @@ if summary_p.is_file():
     # Strict NOP = 0.0 rule: an unmodified/blank stub scoring <= 0.01 yields 0.0 reward
     valid = (build_rc == 0) and (grade_rc == 0) and (not err) and (overall > 0.01)
     reward = round(max(0.0, min(1.0, overall)), 6) if valid else 0.0
-    payload.update({
+    numeric_rewards = {
+        "reward": reward,
+        "overall": round(overall, 6),
+        "valid": 1 if valid else 0,
+    }
+    for sec_name, sec_obj in sorted((s.get("sections") or {}).items()):
+        if isinstance(sec_obj, dict) and isinstance(sec_obj.get("score"), (int, float)):
+            numeric_rewards[f"section_{sec_name}"] = round(float(sec_obj["score"]), 6)
+    details.update({
         "status": "valid" if valid else "invalid",
         "overall": round(overall, 6),
         "reward": reward,
@@ -118,6 +131,7 @@ if summary_p.is_file():
     (log_dir / "summary.json").write_text(json.dumps(s, indent=2) + "\n", encoding="utf-8")
 
 (log_dir / "reward.txt").write_text(f"{reward:.6f}\n", encoding="utf-8")
-(log_dir / "reward.json").write_text(json.dumps(payload, indent=2) + "\n", encoding="utf-8")
-print(json.dumps(payload, indent=2))
+(log_dir / "reward.json").write_text(json.dumps(numeric_rewards, indent=2) + "\n", encoding="utf-8")
+(log_dir / "details.json").write_text(json.dumps(details, indent=2) + "\n", encoding="utf-8")
+print(json.dumps(details, indent=2))
 PY

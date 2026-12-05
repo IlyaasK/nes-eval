@@ -1,0 +1,51 @@
+# Harbor multi-container clean-room topology for NES Eval v2.1.
+#
+#   main     Agent sandbox (`nes-eval-task:latest`): Rust + wasm32-unknown-unknown +
+#            wasmtime + spec/ + dev-roms/ + oracle client. NO grader, NO evaluation
+#            corpus, NO reference WASM binary. Attached ONLY to internal `oracle`.
+#   services Reference emulator oracle sidecar (`nes-eval-services:latest`) over
+#            internal HTTP `:8001` (`oracle` network, no internet egress).
+#
+# Final verification runs in a SEPARATE clean-room verifier container
+# (`[verifier] environment_mode = "separate"` in `task.toml`) that receives only
+# the sanitized submission source artifacts (`/task/Cargo.toml`, `/task/src`).
+
+services:
+  main:
+    pull_policy: never
+    user: "1000:1000"
+    working_dir: /task
+    cap_drop: [ALL]
+    security_opt:
+      - no-new-privileges:true
+    networks: [oracle]
+    environment:
+      NES_SERVICES_URL: "http://services:8001"
+      NES_SERVICES_TOKEN: ""
+      NO_PROXY: "localhost,127.0.0.1,services"
+    volumes:
+      - task-work:/task
+      - agent-home:/home/agent
+
+  services:
+    image: ${NES_EVAL_SERVICES_IMAGE:-nes-eval-services:latest}
+    pull_policy: never
+    depends_on:
+      main:
+        condition: service_started
+    cap_drop: [ALL]
+    security_opt:
+      - no-new-privileges:true
+    networks: [oracle]
+    environment:
+      NES_SERVICES_TOKEN: ""
+    volumes:
+      - task-work:/task
+
+volumes:
+  task-work:
+  agent-home:
+
+networks:
+  oracle:
+    internal: true

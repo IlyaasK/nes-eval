@@ -5,7 +5,11 @@
 # Never uses the GPL reference emulator (RustyNES) as a solution.
 set -euo pipefail
 
-NES_CORE_SRC="${NES_CORE_SRC:-/opt/nes-eval/candidates/nes-core}"
+SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+NES_CORE_SRC="${NES_CORE_SRC:-$SCRIPT_DIR/nes-core}"
+if [ ! -d "$NES_CORE_SRC" ] && [ -d "/opt/nes-eval/candidates/nes-core" ]; then
+  NES_CORE_SRC="/opt/nes-eval/candidates/nes-core"
+fi
 TASK_DIR="${NES_TASK_DIR:-/task}"
 
 if [ ! -d "$NES_CORE_SRC" ]; then
