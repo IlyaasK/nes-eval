@@ -1,0 +1,74 @@
+{
+  "schema_version": "1.4",
+  "task_name": "ilyaask/nes-eval",
+  "task_version": "2.1.0",
+  "verifier_mode": "separate-two-phase-nobody+synthesized-canaries",
+  "provenance": {
+    "harbor_lint_default_findings": 0,
+    "nop_reward": 0.0,
+    "oracle_reward": 0.862187,
+    "oracle_canary_video": 1.0,
+    "grader_main_sha256": "90307fdad145c69e09fc066acbe16c411fbf07cf97bb1d39ccebd5e0ff90b051",
+    "canary_rs_sha256": "f542b23b444c5882c1577fe467df89d3f4d0db54b6365cfcca831317124c0b81",
+    "corpus_config_sha256": "915834425ae707e5fbe3ac70bc5dc3b4befddd36528a2db0717946cff5b4229b"
+  },
+  "file_count": 14,
+  "files": {
+    "nes-eval/environment/Dockerfile": {
+      "sha256": "894509a23565b5ad5b4a2f897a57981f1808afc91d8ae009c6305b65e6c48991",
+      "bytes": 334
+    },
+    "nes-eval/environment/docker-compose.yaml": {
+      "sha256": "fd61607690947d411fb52686f25d4c7b7a7a5e395905e91c59201ca9e1a2593c",
+      "bytes": 1508
+    },
+    "nes-eval/instruction.md": {
+      "sha256": "b0eae2fbde8b7d7b5a470117749455dce38b0d52b71402298f55a9b91f4496a6",
+      "bytes": 3101
+    },
+    "nes-eval/solution/nes-core/Cargo.toml": {
+      "sha256": "bce9af96cb39cc300880e72a1d7722b277380ec8d69a330bca4e479c0a2f9bf8",
+      "bytes": 411
+    },
+    "nes-eval/solution/nes-core/src/apu.rs": {
+      "sha256": "a24724dfbc5c513a825c0232accdd66297b86fb52dec5cd221f7e86efbd3ba07",
+      "bytes": 17696
+    },
+    "nes-eval/solution/nes-core/src/bus.rs": {
+      "sha256": "c2b0f30eac75ef42cfd09545c25dd42ce3182b6efca05da20b146d09a1eacda8",
+      "bytes": 4888
+    },
+    "nes-eval/solution/nes-core/src/cart.rs": {
+      "sha256": "94f018d42fda3e31dcfc251fc553f1c30c5f7c00a8f58f1df853c567d884023d",
+      "bytes": 13423
+    },
+    "nes-eval/solution/nes-core/src/cpu.rs": {
+      "sha256": "4c9c53e22b65cfac11f83a9ee4f5a1661be4a3ae42b2304f872f1b94986f850c",
+      "bytes": 24098
+    },
+    "nes-eval/solution/nes-core/src/lib.rs": {
+      "sha256": "0abad35b2df3c3086a2cf7a75ff648a6fd09c068cb14c13051df48be5277fb22",
+      "bytes": 5001
+    },
+    "nes-eval/solution/nes-core/src/ppu.rs": {
+      "sha256": "3090fb7aa15f8e7feda24766e10f7826f5efa8fd5dfdb50fa23169ea3af0b434",
+      "bytes": 15799
+    },
+    "nes-eval/solution/solve.sh": {
+      "sha256": "023e697e09a8ccdbb00d56b962f34b3dd40bbe78f27ea0de555e9c16985878cf",
+      "bytes": 1426
+    },
+    "nes-eval/task.toml": {
+      "sha256": "c43697b2e915583ea8ac9a6c3419b0adcd2d51b234d72f6a395f44af071557d7",
+      "bytes": 2272
+    },
+    "nes-eval/tests/test.sh": {
+      "sha256": "eeb5ba3dfffc492e2ed9eb5d02ed8c5ce0beee9e6a17a48671fd6eee326dd839",
+      "bytes": 15589
+    },
+    "trial-analysis.toml": {
+      "sha256": "a7a31da2ca01a983e0ee3f5577f809b658009a6b260bf3a27c867e96ca7e0c53",
+      "bytes": 3514
+    }
+  }
+}

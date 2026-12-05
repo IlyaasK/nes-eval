@@ -86,8 +86,10 @@ COPY --chown=root:root spec/docs/ spec/docs/
 # corpus, each with its license (corpus/roms/dev/README.md).
 COPY --chown=root:root corpus/roms/dev/ dev-roms/
 
-# Task prompt (read-only)
+# Task prompt & budget timer (read-only)
 COPY --chown=root:root --chmod=0444 quickstart/task/TASK.md .
+COPY --chown=root:root --chmod=0555 quickstart/task/timer.sh /task/timer.sh
+RUN ln -sf /task/timer.sh /usr/local/bin/timer
 
 # ─── Git repo init ────────────────────────────────────────────────────
 # Init as root, hand /task (minus spec, dev-roms, TASK.md) to the agent.
@@ -101,13 +103,14 @@ RUN git init -q && \
     git add -A && git commit -m "initial task environment" -q && \
     git config core.sharedRepository 0664 && \
     chown -R agent:nes /task && \
-    chown -R root:root /task/spec /task/dev-roms /task/TASK.md && \
+    chown -R root:root /task/spec /task/dev-roms /task/TASK.md /task/timer.sh && \
     find /task -type d -exec chmod 2775 {} + && \
     find /task -type f \
         -not -path "/task/spec/*" -not -path "/task/dev-roms/*" \
-        -not -path "/task/TASK.md" -exec chmod 0664 {} + && \
+        -not -path "/task/TASK.md" -not -path "/task/timer.sh" -exec chmod 0664 {} + && \
     chmod -R a-w,a+rX /task/spec /task/dev-roms && \
-    chmod a-w,a+r /task/TASK.md
+    chmod a-w,a+r /task/TASK.md && \
+    chmod 0555 /task/timer.sh
 
 ENV RUST_BACKTRACE=1 \
     HOME=/home/agent \

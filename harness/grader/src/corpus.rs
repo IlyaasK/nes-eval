@@ -194,6 +194,31 @@ pub struct Summary {
 
     /// CPU and memory use behind the efficiency section.
     pub resources: Resources,
+
+    /// Optional per-run synthesized 6502/PPU/APU canary ROM verification results.
+    /// Populated when `--canary-seed` is passed; omitted otherwise.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub canary: Option<CanarySummary>,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct CanaryRomResult {
+    pub id: String,
+    pub rom_sha256: String,
+    pub frames: u32,
+    pub video_score: f64,
+    pub audio_score: f64,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub error: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct CanarySummary {
+    pub seed: u64,
+    pub roms: Vec<CanaryRomResult>,
+    pub video_mean: f64,
+    pub audio_mean: f64,
+    pub score: f64,
 }
 
 /// Fuel is wasmtime's instruction-ish counter: deterministic, unlike time.
@@ -255,6 +280,7 @@ impl Summary {
             overall: 0.0,
             partial: false,
             resources: Resources::default(),
+            canary: None,
         }
     }
 }

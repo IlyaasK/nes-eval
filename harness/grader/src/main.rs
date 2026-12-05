@@ -33,7 +33,11 @@ use lockstep::{lockstep_with_options, video_encode::VideoEncoder, LockstepTiming
 use rayon::prelude::*;
 use serde::Deserialize;
 
-use grader::corpus::{Corpus, ResourceUse, SectionScore, Summary, TestCase, TestCaseScore};
+use grader::canary::synthesize_canary;
+use grader::corpus::{
+    CanaryRomResult, CanarySummary, Corpus, ResourceUse, SectionScore, Summary, TestCase,
+    TestCaseScore,
+};
 use grader::ref_cache;
 use grader::wasm_candidate::{CompiledWasm, WasmCandidate};
 
@@ -175,6 +179,9 @@ fn main() -> Result<()> {
     let mut deterministic_fuel = false;
     let mut commercial_only = false;
     let mut strict_unseen = false;
+    let mut canary_seed: Option<u64> = None;
+    let mut canary_count: usize = 3;
+    let mut canary_frames: u32 = 120;
     while let Some(a) = args.next() {
         if a == "--config" {
             config_path = Some(PathBuf::from(
@@ -199,6 +206,15 @@ fn main() -> Result<()> {
             commercial_only = true;
         } else if a == "--strict-unseen" {
             strict_unseen = true;
+        } else if a == "--canary-seed" {
+            let v = args.next().context("--canary-seed needs a u64 seed")?;
+            canary_seed = Some(v.parse::<u64>().context("--canary-seed must be a u64")?);
+        } else if a == "--canary-count" {
+            let v = args.next().context("--canary-count needs a positive integer")?;
+            canary_count = v.parse::<usize>().context("--canary-count must be a positive integer")?;
+        } else if a == "--canary-frames" {
+            let v = args.next().context("--canary-frames needs a positive integer")?;
+            canary_frames = v.parse::<u32>().context("--canary-frames must be a positive integer")?;
         } else if a == "--section" {
             let s = args.next().context("--section needs comma-separated section names")?;
             section_filter = Some(s.split(',').map(|x| x.trim().to_string()).filter(|x| !x.is_empty()).collect());
@@ -624,6 +640,117 @@ fn main() -> Result<()> {
 
     summary.sections = section_details.clone();
     summary.overall = overall;
+
+    // ═══════════════════════════════════════════════════════════════════
+    // Per-run synthesized 6502/PPU/APU canary ROM anti-CRC32 verification
+    // ═══════════════════════════════════════════════════════════════════
+    if let Some(seed) = canary_seed {
+        let n_canaries = canary_count.max(1);
+        let ref_compiled = ref_compiled_cell.get_or_init(|| {
+            CompiledWasm::compile(&ref_wasm_bytes, true).expect("compiling reference wasm")
+        });
+        let rom_results: Vec<CanaryRomResult> = (0..n_canaries)
+            .into_par_iter()
+            .map(|idx| {
+                let c = synthesize_canary(seed, idx, canary_frames);
+                let rom_sha256 = ref_cache::sha256_hex(&c.rom);
+                let mut ref_emu = match WasmCandidate::from_compiled(
+                    ref_compiled,
+                    "reference".into(),
+                    config.fuel_per_frame,
+                    config.fuel_load_rom,
+                ) {
+                    Ok(r) => r,
+                    Err(e) => {
+                        return CanaryRomResult {
+                            id: c.id,
+                            rom_sha256,
+                            frames: c.frames,
+                            video_score: 0.0,
+                            audio_score: 0.0,
+                            error: Some(format!("ref init error: {e:#}")),
+                        };
+                    }
+                };
+                if let Err(e) = ref_emu.load_rom(&c.rom) {
+                    return CanaryRomResult {
+                        id: c.id,
+                        rom_sha256,
+                        frames: c.frames,
+                        video_score: 0.0,
+                        audio_score: 0.0,
+                        error: Some(format!("ref load_rom error: {e:#}")),
+                    };
+                }
+                let mut cand_emu = match WasmCandidate::from_compiled(
+                    &compiled_fuel,
+                    candidate_label.clone(),
+                    config.fuel_per_frame,
+                    config.fuel_load_rom,
+                ) {
+                    Ok(w) => w,
+                    Err(e) => {
+                        return CanaryRomResult {
+                            id: c.id,
+                            rom_sha256,
+                            frames: c.frames,
+                            video_score: 0.0,
+                            audio_score: 0.0,
+                            error: Some(format!("candidate init error: {e:#}")),
+                        };
+                    }
+                };
+                if let Err(e) = cand_emu.load_rom(&c.rom) {
+                    return CanaryRomResult {
+                        id: c.id,
+                        rom_sha256,
+                        frames: c.frames,
+                        video_score: 0.0,
+                        audio_score: 0.0,
+                        error: Some(format!("candidate load_rom trapped: {e:#}")),
+                    };
+                }
+                for _ in 0..config.candidate_boot_frames {
+                    cand_emu.run_frame_index_only();
+                }
+                let out = lockstep_with_options(
+                    &mut ref_emu,
+                    &mut cand_emu,
+                    c.frames,
+                    &c.replay,
+                    None,
+                    None,
+                    true,
+                    None,
+                );
+                let v = out.result.video_score();
+                let a = out.result.audio_score.unwrap_or(0.0);
+                CanaryRomResult {
+                    id: c.id,
+                    rom_sha256,
+                    frames: c.frames,
+                    video_score: v,
+                    audio_score: a,
+                    error: None,
+                }
+            })
+            .collect();
+
+        let n_f = rom_results.len().max(1) as f64;
+        let video_mean = rom_results.iter().map(|r| r.video_score).sum::<f64>() / n_f;
+        let audio_mean = rom_results.iter().map(|r| r.audio_score).sum::<f64>() / n_f;
+        let score = 0.7 * video_mean + 0.3 * audio_mean;
+        eprintln!(
+            "  canary (seed={seed}, n={n_canaries}): video={video_mean:.4} audio={audio_mean:.4} score={score:.4}"
+        );
+        summary.canary = Some(CanarySummary {
+            seed,
+            roms: rom_results,
+            video_mean,
+            audio_mean,
+            score,
+        });
+    }
 
     // ═══════════════════════════════════════════════════════════════════
     // Report

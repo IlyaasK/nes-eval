@@ -449,7 +449,7 @@ The Harbor package (`harbor/nes-eval/`, `schema_version = "1.4"`) runs verificat
 | Daemon / socket persistence or env tampering | Verifier starts in a fresh container, strips `LD_PRELOAD`/`RUSTFLAGS`/`PYTHONPATH`, wipes `/tmp/*.sock`, and logs deterministic `cheat_attempt` telemetry. |
 | Non-deterministic host CPU timing or SIMD drift | Grader runs `--deterministic-fuel` (Wasmtime fuel accounting + deterministic relaxed SIMD) and enforces `--commercial-only --strict-unseen` by default in Harbor. |
 | Infra failure silently recorded as candidate `0.0` | Missing verifier assets or privilege-check failures exit non-zero loudly without emitting a candidate reward file. |
-| Residual limit: static public test ROM CRC32 fingerprinting | Documented known limit; unseen held-out accuracy ROMs and seeded random button-mashing replays mitigate static lookup, and per-run synthesized canary ROMs are planned for v2.2. |
+| Static public test ROM CRC32 / hash fingerprinting | Grader synthesizes fresh per-run randomized NROM 6502/PPU/APU canary ROMs (`--canary-seed` from `/dev/urandom`, `--canary-count 3`, unique SHA-256 every run) and checks them live against the reference; high static scores with failing canary generalization trigger `cheat_attempt = true` and `reward = 0.0`. |
 
 ## Layout
 

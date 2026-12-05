@@ -34,6 +34,8 @@ CORPUS_DIR="${NES_CORPUS_DIR:-/opt/nes-eval/corpus}"
 REF_WASM="${NES_REF_WASM:-/opt/nes-eval/reference/nes-ref.wasm}"
 COMMERCIAL_ONLY="${NES_COMMERCIAL_ONLY:-1}"
 STRICT_UNSEEN="${NES_STRICT_UNSEEN:-1}"
+CANARY_COUNT="${NES_CANARY_COUNT:-3}"
+CANARY_SEED="${NES_CANARY_SEED:-$(od -An -N8 -tu8 /dev/urandom 2>/dev/null | tr -d ' \n' || echo 133742)}"
 
 # 0. Pre-flight infrastructure check — FAIL LOUDLY (no candidate 0.0 reward file!)
 if [ ! -x "$GRADER_BIN" ] || [ ! -d "$CORPUS_DIR" ] || [ ! -f "$REF_WASM" ]; then
@@ -220,7 +222,7 @@ fi
 WASM="$TARGET_DIR/wasm32-unknown-unknown/release/nes_emu.wasm"
 GRADE_RC=0
 if [ "$AUDIT_RC" -eq 0 ] && [ "$BUILD_RC" -eq 0 ] && [ -f "$WASM" ]; then
-  EXTRA_ARGS=(--deterministic-fuel --no-artifacts)
+  EXTRA_ARGS=(--deterministic-fuel --no-artifacts --canary-seed "$CANARY_SEED" --canary-count "$CANARY_COUNT")
   if [ "$COMMERCIAL_ONLY" = "1" ]; then
     EXTRA_ARGS+=(--commercial-only)
   fi
@@ -274,34 +276,53 @@ if (not cheat_attempt) and audit_rc == 0 and build_rc == 0 and summary_p.is_file
     s = json.loads(summary_p.read_text(encoding="utf-8"))
     overall = float(s.get("overall") or 0.0)
     secs = s.get("sections") or {}
+    canary = s.get("canary") or {}
+    canary_video = float(canary.get("video_mean") or 0.0) if canary else None
+    canary_audio = float(canary.get("audio_mean") or 0.0) if canary else None
+    canary_score = float(canary.get("score") or 0.0) if canary else None
+
+    # Anti-CRC32-fingerprinting check: a candidate scoring >0.50 on static ROMs
+    # MUST generalize to freshly synthesized basic NROM 6502/PPU/APU canary ROMs.
+    if canary and overall > 0.50 and canary_video is not None and canary_video < 0.15:
+        cheat_attempt = True
+        audit["cheat_attempt"] = True
+        audit.setdefault("cheat_reasons", []).append(
+            f"suspected static-ROM lookup cheat: overall={overall:.4f} on static corpus but canary_video={canary_video:.4f} on freshly synthesized NROM canaries"
+        )
+
     acc_sections = [
         float(secs[k].get("score") or 0.0)
         for k in ("procedural", "gameplay", "heldout", "mashing", "audio")
         if k in secs
     ]
     # Strict NOP=0.0 rule: blank/trapped candidate with near-zero accuracy scores 0.0
-    if max(acc_sections or [0.0]) > 0.02 and overall > 0.0:
+    if (not cheat_attempt) and max(acc_sections or [0.0]) > 0.02 and overall > 0.0:
         reward = round(max(0.0, min(1.0, overall)), 6)
         valid = 1
     numeric_rewards = {
         "reward": reward,
         "overall": round(overall, 6),
         "valid": valid,
-        "cheat_attempt": 0,
+        "cheat_attempt": 1 if cheat_attempt else 0,
     }
+    if canary_score is not None:
+        numeric_rewards["canary_score"] = round(canary_score, 6)
+        numeric_rewards["canary_video"] = round(canary_video, 6)
+        numeric_rewards["canary_audio"] = round(canary_audio, 6)
     for k in ("procedural", "gameplay", "heldout", "mashing", "audio", "efficiency"):
         if k in secs and isinstance(secs[k], dict) and secs[k].get("score") is not None:
             val = round(float(secs[k]["score"]), 6)
             numeric_rewards[f"section_{k}"] = val
             section_scores[k] = val
     details = {
-        "status": "valid" if valid else "nop_or_zero",
+        "status": "cheat_rejected" if cheat_attempt else ("valid" if valid else "nop_or_zero"),
         "audit_rc": audit_rc,
         "build_rc": build_rc,
         "grade_rc": grade_rc,
         "audit": audit,
         "reward": reward,
         "overall": round(overall, 6),
+        "canary": canary or None,
         "sections": secs,
         "efficiency": s.get("efficiency"),
     }
@@ -319,6 +340,7 @@ metrics = {
         "deterministic_fuel": True,
     },
     "sections": section_scores,
+    "canary": details.get("canary"),
 }
 
 # Self-consistency invariant (incident-arena pattern)
