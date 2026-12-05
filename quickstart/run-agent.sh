@@ -276,11 +276,10 @@ start_agent() {   # $1 = command, $2 = prompt
             exec timeout --kill-after=30 "$1" bash -lc "$NES_AGENT_CMD"
         ' _ "$remaining" < /dev/null 2>&1
     ) | python3 -c '
-import sys
+import os, sys
 cap = int(sys.argv[1]); out = open(sys.argv[2], "wb"); written = 0; truncated = False
-inp = sys.stdin.buffer
 while True:
-    chunk = inp.read(65536)
+    chunk = os.read(0, 65536)
     if not chunk: break
     if written < cap:
         take = chunk[:cap - written]
