@@ -436,6 +436,19 @@ v1.1 are not comparable with v1.0 runs.
   messages embed them), so any edit to `reference/src/lib.rs` invalidates
   every cache.
 
+## Hackability Assessment & Verifier Isolation
+
+The Harbor package (`harbor/nes-eval/`, `schema_version = "1.4"`) runs verification in a **separate clean-room verifier container** (`verifier.environment_mode = "separate"`, `network_mode = "no-network"`):
+
+| Attack vector | Mitigation |
+|---|---|
+| Reading reference WASM or corpus during agent run | Absent from `nes-eval-task`; reference lives only behind the HTTP oracle sidecar on an internal Docker network. |
+| Build-time `build.rs` / proc-macro / `path` dep exfiltration during grading | Static `Cargo.toml` audit rejects `build.rs`, `package.build`, `proc-macro`, non-empty `[workspace]`, `build-dependencies`, symlinks, and `path`/`git` deps **and** Phase A runs `cargo build --offline` as `nobody` (`65534:65534`) with `/opt/nes-eval/` and `/tests/` `chmod 700 root:root` (enforced by a runtime privilege self-check). |
+| Daemon / socket persistence or env tampering | Verifier starts in a fresh container, strips `LD_PRELOAD`/`RUSTFLAGS`/`PYTHONPATH`, wipes `/tmp/*.sock`, and logs deterministic `cheat_attempt` telemetry. |
+| Non-deterministic host CPU timing or SIMD drift | Grader runs `--deterministic-fuel` (Wasmtime fuel accounting + deterministic relaxed SIMD) and enforces `--commercial-only --strict-unseen` by default in Harbor. |
+| Infra failure silently recorded as candidate `0.0` | Missing verifier assets or privilege-check failures exit non-zero loudly without emitting a candidate reward file. |
+| Residual limit: static public test ROM CRC32 fingerprinting | Documented known limit; unseen held-out accuracy ROMs and seeded random button-mashing replays mitigate static lookup, and per-run synthesized canary ROMs are planned for v2.2. |
+
 ## Layout
 
 | Path | What | License |

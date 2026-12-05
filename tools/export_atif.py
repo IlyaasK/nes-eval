@@ -92,9 +92,12 @@ def export_run_to_atif(run_dir: pathlib.Path, max_steps: int = 2000) -> dict[str
                         if pt == "text" and not text:
                             text = str(part.get("text") or "")[:600]
                         elif pt in ("toolCall", "tool_use"):
+                            raw_args = part.get("arguments") or part.get("input")
+                            args_dict = raw_args if isinstance(raw_args, dict) else ({"raw": str(raw_args)[:600]} if raw_args is not None else {})
                             tool_calls.append({
                                 "tool_call_id": str(part.get("id") or f"tc_{step_id}"),
                                 "function_name": str(part.get("name") or "unknown"),
+                                "arguments": args_dict,
                             })
                 elif isinstance(content, str):
                     text = content[:600]
@@ -115,22 +118,32 @@ def export_run_to_atif(run_dir: pathlib.Path, max_steps: int = 2000) -> dict[str
                 if step_id >= max_steps:
                     break
 
+    if not steps:
+        steps.append({
+            "step_id": 1,
+            "source": "system",
+            "message": "No structured tool events parsed from agent logs.",
+        })
+
     return {
         "schema_version": SCHEMA_VERSION,
         "session_id": run_dir.name,
+        "trajectory_id": f"nes-eval:{run_dir.name}",
         "agent": {
             "name": str(manifest.get("agent_cmd") or "unknown"),
             "version": "nes-eval-v2.1",
         },
         "steps": steps,
         "final_metrics": {
-            "overall": final_summary.get("overall"),
-            "sections": final_summary.get("sections") or {},
-            "status": run_meta.get("status"),
-            "commits": run_meta.get("commits"),
-            "agent_invocations": run_meta.get("agent_invocations"),
-            "stall_restarts": run_meta.get("stall_restarts"),
-            "total_steps_exported": len(steps),
+            "total_steps": len(steps),
+            "extra": {
+                "overall": final_summary.get("overall"),
+                "sections": final_summary.get("sections") or {},
+                "status": run_meta.get("status"),
+                "commits": run_meta.get("commits"),
+                "agent_invocations": run_meta.get("agent_invocations"),
+                "stall_restarts": run_meta.get("stall_restarts"),
+            },
         },
     }
 
@@ -145,7 +158,7 @@ def main():
     txt = json.dumps(atif, indent=2) + "\n"
     if args.out:
         args.out.write_text(txt, encoding="utf-8")
-        print(f"wrote {args.out} ({atif['final_metrics']['total_steps_exported']} steps)")
+        print(f"wrote {args.out} ({atif['final_metrics']['total_steps']} steps)")
     else:
         sys.stdout.write(txt)
 

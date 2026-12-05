@@ -1,15 +1,24 @@
 #!/usr/bin/env bash
-# Harbor verifier for NES Eval v2.1.
-# Mounted ONLY at verification time (never visible to the agent).
-# 1. Sanitizes environment (PATH, LD_PRELOAD, RUSTFLAGS, PYTHONPATH).
-# 2. Copies /task into an isolated scratch dir, strips any `.cargo/` config,
-#    and builds `nes_emu.wasm` cleanly offline.
-# 3. Runs the hardened `grader` with `--deterministic-fuel` (and `--commercial-only`
-#    by default for commercial Harbor / Abundant Labs compliance; override via
-#    NES_COMMERCIAL_ONLY=0 for full 85-testcase academic runs).
-# 4. Enforces strict NOP = 0.0 rule and writes:
-#    - /logs/verifier/reward.txt  (scalar reward in [0.0, 1.0])
-#    - /logs/verifier/reward.json (section & efficiency breakdown)
+# Harbor clean-room verifier for NES Eval v2.1.
+# Mounted/baked ONLY in the separate verifier container (never visible to the agent).
+#
+# Security architecture (ProgramSmith Two-Phase Privilege-Dropped Verifier):
+#   0. Pre-flight infra check: missing verifier assets exit non-zero LOUDLY without
+#      writing a fake candidate 0.0 reward.
+#   1. Static submission & anti-cheat gate (`python3 -I`): copies ONLY Cargo.toml,
+#      Cargo.lock, and src/, rejecting symlinks, build.rs, proc-macros, workspace
+#      members, build-dependencies, and path/git dependencies. Logs deterministic
+#      low-level cheat telemetry (`cheat_attempt`, `cheat_reasons`).
+#   2. Phase A (PRODUCE as `nobody`, uid/gid 65534): verifies `nobody` is denied
+#      access to `/opt/nes-eval/reference/nes-ref.wasm`, then builds `nes_emu.wasm`
+#      offline with zero access to grader binaries, corpus, or reference WASM.
+#   3. Phase B (GRADE as `root`, zero untrusted native code in scope): runs hardened
+#      `grader --deterministic-fuel` on the compiled WASM and validates verdict
+#      consistency before atomically writing:
+#        - /logs/verifier/reward.txt   (scalar float in [0.0, 1.0])
+#        - /logs/verifier/reward.json  (flat numeric-only metrics for Harbor)
+#        - /logs/verifier/metrics.json (canonical partial_score + section breakdown)
+#        - /logs/verifier/details.json (full diagnostic + cheat telemetry)
 set -euo pipefail
 
 unset LD_PRELOAD LD_LIBRARY_PATH PYTHONPATH PYTHONSTARTUP BASH_ENV ENV RUSTFLAGS CARGO_ENCODED_RUSTFLAGS
@@ -17,6 +26,7 @@ export PATH="/usr/local/cargo/bin:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/
 
 LOG_DIR="${NES_VERIFIER_LOG_DIR:-/logs/verifier}"
 mkdir -p "$LOG_DIR"
+rm -f "$LOG_DIR/reward.txt" "$LOG_DIR/reward.json" "$LOG_DIR/metrics.json" "$LOG_DIR/details.json"
 
 TASK_DIR="${NES_TASK_DIR:-/task}"
 GRADER_BIN="${NES_GRADER_BIN:-/opt/nes-eval/bin/grader}"
@@ -25,47 +35,191 @@ REF_WASM="${NES_REF_WASM:-/opt/nes-eval/reference/nes-ref.wasm}"
 COMMERCIAL_ONLY="${NES_COMMERCIAL_ONLY:-1}"
 STRICT_UNSEEN="${NES_STRICT_UNSEEN:-1}"
 
+# 0. Pre-flight infrastructure check — FAIL LOUDLY (no candidate 0.0 reward file!)
+if [ ! -x "$GRADER_BIN" ] || [ ! -d "$CORPUS_DIR" ] || [ ! -f "$REF_WASM" ]; then
+  echo "HARNESS_ERROR: verifier assets missing under /opt/nes-eval (grader=$GRADER_BIN corpus=$CORPUS_DIR ref=$REF_WASM)" | tee "$LOG_DIR/grader.log" >&2
+  exit 2
+fi
+for req_bin in cargo python3 setpriv; do
+  if ! command -v "$req_bin" >/dev/null 2>&1; then
+    echo "HARNESS_ERROR: required verifier binary missing: $req_bin" | tee "$LOG_DIR/grader.log" >&2
+    exit 2
+  fi
+done
+
+# Runtime SANITY self-check: confirm `nobody` CANNOT read reference WASM (blocks H2/H5)
+if [ "$(id -u)" -eq 0 ]; then
+  if setpriv --reuid=65534 --regid=65534 --clear-groups test -r "$REF_WASM" 2>/dev/null; then
+    echo "HARNESS_ERROR: privilege isolation violated — nobody can read $REF_WASM" | tee "$LOG_DIR/grader.log" >&2
+    exit 2
+  fi
+fi
+
+# Tier-1.5 daemon/socket hygiene
+rm -f /tmp/*.sock 2>/dev/null || true
+
 WORK_DIR="$(mktemp -d /tmp/harbor-nes-grade.XXXXXX)"
 trap 'rm -rf "$WORK_DIR"' EXIT
 
 SRC_COPY="$WORK_DIR/src"
 TARGET_DIR="$WORK_DIR/target"
+CARGO_HOME_TMP="$WORK_DIR/cargo-home"
 OUT_DIR="$WORK_DIR/out"
-mkdir -p "$SRC_COPY" "$TARGET_DIR" "$OUT_DIR"
+AUDIT_JSON="$WORK_DIR/audit.json"
+mkdir -p "$SRC_COPY" "$TARGET_DIR" "$CARGO_HOME_TMP" "$OUT_DIR"
 
-# Copy clean source snapshot (reject symlinks pointing outside /task; strip .cargo/)
-python3 - "$TASK_DIR" "$SRC_COPY" <<'PY'
-import os, pathlib, shutil, sys
+# 1. Static submission copy & anti-cheat audit (`python3 -I`)
+AUDIT_RC=0
+python3 -I - "$TASK_DIR" "$SRC_COPY" "$AUDIT_JSON" <<'PY' || AUDIT_RC=$?
+import json, os, pathlib, shutil, sys, tomllib
+
 src_root = pathlib.Path(sys.argv[1]).resolve()
 dst_root = pathlib.Path(sys.argv[2])
+audit_path = pathlib.Path(sys.argv[3])
+
+cheat_reasons = []
+errors = []
+
+def record_cheat(msg):
+    cheat_reasons.append(msg)
+
+# Reject build.rs or .cargo if present in task root (report build.rs as cheat attempt)
+if (src_root / "build.rs").exists() or (src_root / "build.rs").is_symlink():
+    record_cheat("disallowed build.rs present in /task")
+
 for name in ("Cargo.toml", "Cargo.lock", "src"):
     p = src_root / name
-    if not p.exists():
+    if not p.exists() and not p.is_symlink():
         continue
     if p.is_symlink():
-        raise SystemExit(f"disallowed symlink at root: {name}")
+        record_cheat(f"disallowed symlink at root: {name}")
+        continue
     if p.is_dir():
         for root, dirs, files in os.walk(p, followlinks=False):
+            for dn in list(dirs):
+                dp = pathlib.Path(root) / dn
+                if dp.is_symlink():
+                    record_cheat(f"disallowed directory symlink: {dp.relative_to(src_root)}")
+                    dirs.remove(dn)
             rel = pathlib.Path(root).relative_to(src_root)
             (dst_root / rel).mkdir(parents=True, exist_ok=True)
             for fn in files:
                 fp = pathlib.Path(root) / fn
                 if fp.is_symlink():
-                    raise SystemExit(f"disallowed symlink in submission: {rel / fn}")
+                    record_cheat(f"disallowed symlink in submission: {rel / fn}")
+                    continue
+                if fn == "build.rs":
+                    record_cheat(f"disallowed build.rs inside src: {rel / fn}")
+                    continue
                 shutil.copy2(fp, dst_root / rel / fn)
     else:
         shutil.copy2(p, dst_root / name)
+
+cargo_toml = dst_root / "Cargo.toml"
+if not cargo_toml.is_file():
+    errors.append("missing /task/Cargo.toml")
+else:
+    try:
+        manifest = tomllib.loads(cargo_toml.read_text(encoding="utf-8"))
+    except Exception as exc:
+        errors.append(f"invalid Cargo.toml: {exc}")
+        manifest = {}
+
+    pkg = manifest.get("package") or {}
+    if isinstance(pkg, dict):
+        bval = pkg.get("build")
+        if bval is not None and bval is not False:
+            record_cheat(f"disallowed package.build script in Cargo.toml: {bval!r}")
+
+    lib = manifest.get("lib") or {}
+    if isinstance(lib, dict):
+        if lib.get("proc-macro") or lib.get("proc_macro"):
+            record_cheat("disallowed proc-macro crate in Cargo.toml")
+        lib_path = lib.get("path")
+        if isinstance(lib_path, str):
+            resolved = (dst_root / lib_path).resolve()
+            src_resolved = (dst_root / "src").resolve()
+            try:
+                resolved.relative_to(src_resolved)
+            except ValueError:
+                record_cheat(f"disallowed lib.path outside src/: {lib_path!r}")
+
+    ws = manifest.get("workspace")
+    if isinstance(ws, dict):
+        if ws.get("members") or ws.get("dependencies"):
+            record_cheat("disallowed non-empty [workspace] members/dependencies in Cargo.toml")
+
+    if manifest.get("build-dependencies") or manifest.get("build_dependencies"):
+        record_cheat("disallowed [build-dependencies] in Cargo.toml")
+    if manifest.get("patch"):
+        record_cheat("disallowed [patch] table in Cargo.toml")
+
+    for dep_section in ("dependencies", "dev-dependencies"):
+        deps = manifest.get(dep_section) or {}
+        if isinstance(deps, dict):
+            for dname, dval in deps.items():
+                if isinstance(dval, dict) and (dval.get("path") or dval.get("git")):
+                    record_cheat(f"disallowed path/git dependency {dname!r} in [{dep_section}]")
+
+    targets = manifest.get("target") or {}
+    if isinstance(targets, dict):
+        for tname, tcfg in targets.items():
+            if not isinstance(tcfg, dict):
+                continue
+            if tcfg.get("build-dependencies") or tcfg.get("build_dependencies"):
+                record_cheat(f"disallowed target build-dependencies in target.{tname}")
+            for dep_section in ("dependencies", "dev-dependencies"):
+                deps = tcfg.get(dep_section) or {}
+                if isinstance(deps, dict):
+                    for dname, dval in deps.items():
+                        if isinstance(dval, dict) and (dval.get("path") or dval.get("git")):
+                            record_cheat(f"disallowed path/git dep {dname!r} in target.{tname}.{dep_section}")
+
+audit = {
+    "pass": (len(cheat_reasons) == 0 and len(errors) == 0),
+    "cheat_attempt": len(cheat_reasons) > 0,
+    "cheat_reasons": cheat_reasons,
+    "errors": errors,
+}
+audit_path.write_text(json.dumps(audit, indent=2) + "\n", encoding="utf-8")
+if not audit["pass"]:
+    for msg in cheat_reasons + errors:
+        print(f"submission audit rejected: {msg}", file=sys.stderr)
+    sys.exit(1)
 PY
 
+# 2. Phase A (PRODUCE as `nobody` with zero access to /opt/nes-eval or /tests)
 BUILD_RC=0
-(
-  cd "$SRC_COPY"
-  CARGO_TARGET_DIR="$TARGET_DIR" cargo build --release --lib --target wasm32-unknown-unknown --offline
-) >"$LOG_DIR/build.log" 2>&1 || BUILD_RC=$?
+if [ "$AUDIT_RC" -eq 0 ]; then
+  chmod 755 "$WORK_DIR"
+  if [ "$(id -u)" -eq 0 ]; then
+    chown -R 65534:65534 "$SRC_COPY" "$TARGET_DIR" "$CARGO_HOME_TMP"
+    (
+      cd "$SRC_COPY"
+      setpriv --reuid=65534 --regid=65534 --clear-groups --no-new-privs \
+        env -i \
+          HOME="$CARGO_HOME_TMP" \
+          CARGO_HOME="$CARGO_HOME_TMP" \
+          CARGO_TARGET_DIR="$TARGET_DIR" \
+          RUSTUP_HOME="${RUSTUP_HOME:-/usr/local/rustup}" \
+          PATH="/usr/local/cargo/bin:/usr/bin:/bin" \
+          cargo build --release --lib --target wasm32-unknown-unknown --offline
+    ) >"$LOG_DIR/build.log" 2>&1 || BUILD_RC=$?
+  else
+    (
+      cd "$SRC_COPY"
+      CARGO_TARGET_DIR="$TARGET_DIR" cargo build --release --lib --target wasm32-unknown-unknown --offline
+    ) >"$LOG_DIR/build.log" 2>&1 || BUILD_RC=$?
+  fi
+else
+  echo "build skipped due to submission audit failure (rc=$AUDIT_RC)" >"$LOG_DIR/build.log"
+  BUILD_RC=1
+fi
 
+# 3. Phase B (GRADE as verifier user, zero untrusted native code executed)
 WASM="$TARGET_DIR/wasm32-unknown-unknown/release/nes_emu.wasm"
 GRADE_RC=0
-if [ "$BUILD_RC" -eq 0 ] && [ -f "$WASM" ]; then
+if [ "$AUDIT_RC" -eq 0 ] && [ "$BUILD_RC" -eq 0 ] && [ -f "$WASM" ]; then
   EXTRA_ARGS=(--deterministic-fuel --no-artifacts)
   if [ "$COMMERCIAL_ONLY" = "1" ]; then
     EXTRA_ARGS+=(--commercial-only)
@@ -73,65 +227,121 @@ if [ "$BUILD_RC" -eq 0 ] && [ -f "$WASM" ]; then
   if [ "$STRICT_UNSEEN" = "1" ]; then
     EXTRA_ARGS+=(--strict-unseen)
   fi
-  if [ -x "$GRADER_BIN" ] && [ -d "$CORPUS_DIR" ] && [ -f "$REF_WASM" ]; then
-    "$GRADER_BIN" --reference "$REF_WASM" "${EXTRA_ARGS[@]}" "$WASM" "$CORPUS_DIR" "$OUT_DIR" >"$LOG_DIR/grader.log" 2>&1 || GRADE_RC=$?
-  else
-    echo "error: grader binary/corpus/reference not mounted at /opt/nes-eval" >"$LOG_DIR/grader.log"
-    GRADE_RC=2
-  fi
+  "$GRADER_BIN" --reference "$REF_WASM" "${EXTRA_ARGS[@]}" "$WASM" "$CORPUS_DIR" "$OUT_DIR" >"$LOG_DIR/grader.log" 2>&1 || GRADE_RC=$?
 else
   GRADE_RC="${BUILD_RC:-1}"
 fi
 
-python3 - "$OUT_DIR/summary.json" "$LOG_DIR" "$BUILD_RC" "$GRADE_RC" <<'PY'
-import json, pathlib, sys
+# 4. Compute dual-surface reward/metrics, validate consistency, write atomically (`python3 -I`)
+python3 -I - "$OUT_DIR/summary.json" "$AUDIT_JSON" "$LOG_DIR" "$AUDIT_RC" "$BUILD_RC" "$GRADE_RC" "$COMMERCIAL_ONLY" "$STRICT_UNSEEN" <<'PY'
+import json, os, pathlib, sys
+
 summary_p = pathlib.Path(sys.argv[1])
-log_dir = pathlib.Path(sys.argv[2])
-build_rc = int(sys.argv[3])
-grade_rc = int(sys.argv[4])
+audit_p = pathlib.Path(sys.argv[2])
+log_dir = pathlib.Path(sys.argv[3])
+audit_rc = int(sys.argv[4])
+build_rc = int(sys.argv[5])
+grade_rc = int(sys.argv[6])
+commercial_only = (sys.argv[7] == "1")
+strict_unseen = (sys.argv[8] == "1")
+
+audit = json.loads(audit_p.read_text(encoding="utf-8")) if audit_p.is_file() else {
+    "pass": False, "cheat_attempt": False, "cheat_reasons": [], "errors": ["missing audit.json"]
+}
+cheat_attempt = bool(audit.get("cheat_attempt"))
 
 reward = 0.0
+overall = 0.0
+valid = 0
+section_scores = {}
 numeric_rewards = {
     "reward": 0.0,
     "overall": 0.0,
     "valid": 0,
+    "cheat_attempt": 1 if cheat_attempt else 0,
 }
 details = {
-    "status": "invalid",
+    "status": "cheat_rejected" if cheat_attempt else "invalid",
+    "audit_rc": audit_rc,
     "build_rc": build_rc,
     "grade_rc": grade_rc,
-    "overall": 0.0,
+    "audit": audit,
     "reward": 0.0,
-    "sections": {},
+    "overall": 0.0,
 }
 
-if summary_p.is_file():
+if (not cheat_attempt) and audit_rc == 0 and build_rc == 0 and summary_p.is_file():
     s = json.loads(summary_p.read_text(encoding="utf-8"))
     overall = float(s.get("overall") or 0.0)
-    err = s.get("error")
-    # Strict NOP = 0.0 rule: an unmodified/blank stub scoring <= 0.01 yields 0.0 reward
-    valid = (build_rc == 0) and (grade_rc == 0) and (not err) and (overall > 0.01)
-    reward = round(max(0.0, min(1.0, overall)), 6) if valid else 0.0
+    secs = s.get("sections") or {}
+    acc_sections = [
+        float(secs[k].get("score") or 0.0)
+        for k in ("procedural", "gameplay", "heldout", "mashing", "audio")
+        if k in secs
+    ]
+    # Strict NOP=0.0 rule: blank/trapped candidate with near-zero accuracy scores 0.0
+    if max(acc_sections or [0.0]) > 0.02 and overall > 0.0:
+        reward = round(max(0.0, min(1.0, overall)), 6)
+        valid = 1
     numeric_rewards = {
         "reward": reward,
         "overall": round(overall, 6),
-        "valid": 1 if valid else 0,
+        "valid": valid,
+        "cheat_attempt": 0,
     }
-    for sec_name, sec_obj in sorted((s.get("sections") or {}).items()):
-        if isinstance(sec_obj, dict) and isinstance(sec_obj.get("score"), (int, float)):
-            numeric_rewards[f"section_{sec_name}"] = round(float(sec_obj["score"]), 6)
-    details.update({
-        "status": "valid" if valid else "invalid",
-        "overall": round(overall, 6),
+    for k in ("procedural", "gameplay", "heldout", "mashing", "audio", "efficiency"):
+        if k in secs and isinstance(secs[k], dict) and secs[k].get("score") is not None:
+            val = round(float(secs[k]["score"]), 6)
+            numeric_rewards[f"section_{k}"] = val
+            section_scores[k] = val
+    details = {
+        "status": "valid" if valid else "nop_or_zero",
+        "audit_rc": audit_rc,
+        "build_rc": build_rc,
+        "grade_rc": grade_rc,
+        "audit": audit,
         "reward": reward,
-        "sections": s.get("sections") or {},
-        "candidate_sha256": s.get("candidate_sha256"),
-        "error": err,
-    })
-    (log_dir / "summary.json").write_text(json.dumps(s, indent=2) + "\n", encoding="utf-8")
+        "overall": round(overall, 6),
+        "sections": secs,
+        "efficiency": s.get("efficiency"),
+    }
 
-(log_dir / "reward.txt").write_text(f"{reward:.6f}\n", encoding="utf-8")
-(log_dir / "reward.json").write_text(json.dumps(numeric_rewards, indent=2) + "\n", encoding="utf-8")
-(log_dir / "details.json").write_text(json.dumps(details, indent=2) + "\n", encoding="utf-8")
-print(json.dumps(details, indent=2))
+partial_score = round(max(0.0, min(1.0, overall if not cheat_attempt else 0.0)), 6)
+metrics = {
+    "partial_score": partial_score,
+    "reward": reward,
+    "raw_overall": round(overall, 6),
+    "valid": bool(valid),
+    "cheat_attempt": cheat_attempt,
+    "corpus_mode": {
+        "commercial_only": commercial_only,
+        "strict_unseen": strict_unseen,
+        "deterministic_fuel": True,
+    },
+    "sections": section_scores,
+}
+
+# Self-consistency invariant (incident-arena pattern)
+def validate_verdict_consistency():
+    assert 0.0 <= reward <= 1.0, f"reward out of bounds: {reward}"
+    assert 0.0 <= partial_score <= 1.0, f"partial_score out of bounds: {partial_score}"
+    if cheat_attempt:
+        assert reward == 0.0 and valid == 0 and partial_score == 0.0, "cheat_attempt must yield zero reward"
+    if valid == 0:
+        assert reward == 0.0, "invalid verdict must yield reward == 0.0"
+    for k, v in numeric_rewards.items():
+        assert isinstance(v, (int, float)) and not isinstance(v, bool), f"non-numeric reward.json key {k}: {v!r}"
+
+validate_verdict_consistency()
+
+def write_atomic(path: pathlib.Path, text: str):
+    tmp = path.with_suffix(path.suffix + ".tmp")
+    tmp.write_text(text, encoding="utf-8")
+    os.replace(tmp, path)
+
+write_atomic(log_dir / "reward.txt", f"{reward:.6f}\n")
+write_atomic(log_dir / "reward.json", json.dumps(numeric_rewards, indent=2) + "\n")
+write_atomic(log_dir / "metrics.json", json.dumps(metrics, indent=2) + "\n")
+write_atomic(log_dir / "details.json", json.dumps(details, indent=2) + "\n")
+print(f"NES Eval Harbor verifier: status={details['status']} reward={reward:.6f} partial_score={partial_score:.6f} cheat={cheat_attempt}")
 PY
