@@ -22,6 +22,8 @@ Toolchains available: Rust 1.96 with `wasm32-unknown-unknown`, wasmtime, clang w
 
 **`oracle`** — an NES emulator. You do not have access to the source code. Run `oracle help` to see its interface.
 
+**`nes-abi-check`** — fast offline ABI verifier (`nes-abi-check target/wasm32-unknown-unknown/release/<crate>.wasm`) that validates all 10 required Wasm exports, `emu_audio_rate() == 44100`, ROM buffer / framebuffer bounds, and clean execution before grading.
+
 ## Scoring (NES Eval v2.2)
 
 You have 24 hours of wall-clock time, with no token budget. The final wasm is

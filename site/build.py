@@ -147,6 +147,13 @@ REFERENCE_POINTS = [
 
 POSTS = [
     dict(
+        slug="nes-eval-v2-3", date="2026-12-06",
+        title="NES Eval v2.2→v2.3: 5 MIT Expansion Mappers, 8h Red-Team Fuzzing (3,003 ROMs), LTI-Equivalent BLEP & Bank-63 Canaries",
+        summary="Un-saturating NES Eval with 5 clean-room MIT expansion mappers/audio (AxROM, MMC2, MMC5, VRC6a, Sunsoft 5B), "
+                "auditing honest Neon (0.8959 in 1h 40m) and an 8h red-team audit (3,003 differential fuzz ROMs), "
+                "and shipping v2.3 with waveform polarity guards, delayed Blargg & 2 MiB bank-63 canaries, fair 9.5 MiB safe-Rust RAM targets, and official BLEP endorsement.",
+    ),
+    dict(
         slug="nes-eval-v2-1", date="2026-12-04",
         title="NES Eval v2.1: Hardening the WASM Sandbox, 85-Testcase Psychometrics, Harbor Packaging & Forensic Audits",
         summary="Closing P0 grader/WASM/oracle exploits, fixing the pre-load ABI trap, "
@@ -611,9 +618,11 @@ NES emulator that compiles to WebAssembly. The emulator is then run in lockstep
 with the reference across {len(TESTCASES)} testcases ({n_proc} procedural, {n_held} held-out,
 {n_games} recorded gameplay, {n_mash} button-mashing) &mdash; {n_frames:,} frames of picture and sound.</p>
 <p>It is a port of Mechanize's <a href="https://gbaeval.com">GBA Eval</a> to a
-different console, upgraded in v2.1 with Harbor/Verifiers/ATIF packaging, hardened WASM sandboxing,
-stratified bootstrap CIs, and 11/11 live EvalGen calibration.
-<a href="{BASE}/blog/nes-eval-v2-1/">What changed in v2.1</a> ·
+different console, upgraded in v2.2&ndash;v2.3 with 5 MIT expansion mappers &amp; expansion audio, Harbor 1.4 dynamic egress,
+5-family per-run synthesized canaries (delayed Blargg honeypot + 2&nbsp;MiB bank-63 integrity), signed audio polarity guards,
+and LTI-equivalent BLEP endorsement.
+<a href="{BASE}/blog/nes-eval-v2-3/">What changed in v2.2&ndash;v2.3</a> ·
+<a href="{BASE}/blog/nes-eval-v2-1/">v2.1</a> ·
 <a href="{BASE}/blog/porting-gba-eval/">How the port works</a> ·
 <a href="{BASE}/blog/reward-hacking/">Did any model hack the grader?</a> ·
 <a href="{BASE}/play/">Run the emulators in your browser</a></p>

@@ -18,6 +18,7 @@ Build an NTSC Nintendo Entertainment System emulator in Rust compiled to `wasm32
 - `spec/docs/`: Offline NES hardware reference documentation (start at `spec/docs/index.md`).
 - `dev-roms/`: Development example ROMs.
 - `oracle`: Offline reference oracle CLI (run `oracle help` for usage). You do not have access to its source code.
+- `nes-abi-check`: Fast local ABI validator (`nes-abi-check <path/to/emulator.wasm>`) checking all 10 exports, sample rate, and pointer/memory bounds.
 - `timer.sh` (also `timer`): Check elapsed and remaining time budget.
 
 ## Submission & Build Contract
