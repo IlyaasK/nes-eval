@@ -18,10 +18,11 @@ from typing import Any
 
 
 V2_WEIGHTS = {
-    "procedural": 0.20,
-    "replay": 0.20,
-    "heldout": 0.20,
-    "mashing": 0.20,
+    "procedural": 0.17,
+    "replay": 0.17,
+    "heldout": 0.17,
+    "mashing": 0.17,
+    "expansion": 0.12,
     "audio": 0.10,
     "efficiency": 0.10,
 }
@@ -58,7 +59,7 @@ def _stratified_overall(
     eff_ratio: float,
 ) -> float:
     sec_means: dict[str, float] = {}
-    for sec in ("procedural", "replay", "heldout", "mashing"):
+    for sec in ("procedural", "replay", "heldout", "mashing", "expansion"):
         ids = sampled_by_sec.get(sec) or []
         if ids:
             sec_means[sec] = sum(tc_map[i]["video"] for i in ids) / len(ids)
@@ -94,7 +95,7 @@ def bootstrap_ci(summary: dict[str, Any], n_boot: int = 10000, seed: int = 20261
     if not tc_map:
         return {"overall": round(overall, 4), "ci95": [round(overall, 4), round(overall, 4)], "se": 0.0, "heldout_gap": None, "mashing_gap": None}
 
-    by_sec: dict[str, list[str]] = {s: [] for s in ("procedural", "replay", "heldout", "mashing", "audio")}
+    by_sec: dict[str, list[str]] = {s: [] for s in ("procedural", "replay", "heldout", "mashing", "expansion", "audio")}
     for tid, row in tc_map.items():
         if row["section"] in by_sec:
             by_sec[row["section"]].append(tid)
@@ -153,7 +154,7 @@ def bh_fdr_rank_bands(
     overalls = {m: float(models[m].get("overall") or 0.0) for m in names}
 
     common_ids = sorted(set.intersection(*(set(tc_maps[m].keys()) for m in names))) if all(tc_maps.values()) else []
-    by_sec: dict[str, list[str]] = {s: [] for s in ("procedural", "replay", "heldout", "mashing", "audio")}
+    by_sec: dict[str, list[str]] = {s: [] for s in ("procedural", "replay", "heldout", "mashing", "expansion", "audio")}
     for tid in common_ids:
         sec = tc_maps[names[0]][tid]["section"]
         if sec in by_sec:

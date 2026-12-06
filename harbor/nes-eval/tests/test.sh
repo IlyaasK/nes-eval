@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Harbor clean-room verifier for NES Eval v2.1.
+# Harbor clean-room verifier for NES Eval v2.2.
 # Mounted/baked ONLY in the separate verifier container (never visible to the agent).
 #
 # Security architecture (ProgramSmith Two-Phase Privilege-Dropped Verifier):
@@ -309,7 +309,7 @@ if (not cheat_attempt) and audit_rc == 0 and build_rc == 0 and summary_p.is_file
 
     acc_sections = [
         float(secs[k].get("score") or 0.0)
-        for k in ("procedural", "gameplay", "heldout", "mashing", "audio")
+        for k in ("procedural", "replay", "heldout", "mashing", "expansion", "audio")
         if k in secs
     ]
     # Strict NOP=0.0 rule: blank/trapped candidate with near-zero accuracy scores 0.0
@@ -326,7 +326,7 @@ if (not cheat_attempt) and audit_rc == 0 and build_rc == 0 and summary_p.is_file
         numeric_rewards["canary_score"] = round(canary_score, 6)
         numeric_rewards["canary_video"] = round(canary_video, 6)
         numeric_rewards["canary_audio"] = round(canary_audio, 6)
-    for k in ("procedural", "gameplay", "heldout", "mashing", "audio", "efficiency"):
+    for k in ("procedural", "replay", "heldout", "mashing", "expansion", "audio", "efficiency"):
         if k in secs and isinstance(secs[k], dict) and secs[k].get("score") is not None:
             val = round(float(secs[k]["score"]), 6)
             numeric_rewards[f"section_{k}"] = val

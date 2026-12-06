@@ -86,7 +86,7 @@ impl Corpus {
 
         // Validate sections
         for tc in &corpus.testcases {
-            if !["procedural", "replay", "heldout", "mashing"].contains(&tc.section.as_str()) {
+            if !["procedural", "replay", "heldout", "mashing", "expansion"].contains(&tc.section.as_str()) {
                 eprintln!("warning: testcase {} has unknown section '{}'", tc.id, tc.section);
             }
         }

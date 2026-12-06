@@ -140,11 +140,14 @@ with tempfile.TemporaryDirectory(prefix="nes-dt-") as td:
     ok_audit.write_text(json.dumps({"pass": True, "cheat_attempt": False, "cheat_reasons": [], "errors": []}))
     for label, summary, exp_rw, exp_cheat in [
         ("valid_core", {
-            "overall": 0.862187, "sections": {"procedural": {"score": 0.83}, "audio": {"score": 0.886}},
+            "overall": 0.683231, "sections": {
+                "procedural": {"score": 0.83}, "replay": {"score": 0.9997},
+                "expansion": {"score": 0.0}, "audio": {"score": 0.6644},
+            },
             "canary": {"video_mean": 1.0, "audio_mean": 0.82, "score": 0.94, "roms": [
                 {"kind": "nrom_pulsed_apu", "video_score": 1.0}, {"kind": "blargg_honeypot", "video_score": 1.0}
             ]},
-        }, 0.862187, 0),
+        }, 0.683231, 0),
         ("black_stub", {
             "overall": 0.0355, "sections": {"procedural": {"score": 0.14}},
             "canary": {"video_mean": 0.0312, "audio_mean": 0.0, "score": 0.02, "roms": []},

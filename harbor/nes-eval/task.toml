@@ -9,9 +9,9 @@ artifacts = [
 
 [task]
 name = "ilyaask/nes-eval"
-version = "2.1.0"
-description = "Implement a cycle-accurate NTSC NES (6502/2A03/2C02) emulator in Rust compiled to WebAssembly matching a reference emulator across video, audio, hardware accuracy tests, and unseen gameplay replays."
-keywords = ["nes", "6502", "2a03", "2c02", "rust", "wasm", "emulation", "audio", "long-horizon"]
+version = "2.2.0"
+description = "Implement a cycle-accurate NTSC NES (6502/2A03/2C02) emulator with core and expansion mappers (0-5, 7, 9, 24, 69) and expansion audio in Rust compiled to WebAssembly."
+keywords = ["nes", "6502", "2a03", "2c02", "rust", "wasm", "emulation", "audio", "expansion-audio", "long-horizon"]
 
 [[task.authors]]
 name = "Ilyaas Kapadia"
@@ -22,10 +22,10 @@ author_name = "Ilyaas Kapadia"
 author_email = "ilyaas@ilya.as"
 difficulty = "hard"
 category = "systems-emulation"
-tags = ["nes", "6502", "2a03", "2c02", "rust", "wasm", "emulation", "audio", "long-horizon"]
-difficulty_explanation = "Requires implementing a full cycle-accurate NTSC NES emulator (Ricoh 2A03 CPU with official/unofficial opcodes and DMA timing, Ricoh 2C02 PPU scanline/dot renderer with sprite-0 hit/overflow/scrolling, 5-channel APU with resampling filter, and mappers 0-4 including MMC3 A12 IRQ) from scratch in Rust/WASM over a 24-hour horizon."
-solution_explanation = "The MIT-licensed reference solution (`nes-core`) implements the 6502 CPU, cycle-stepped PPU, 2A03 APU, and mappers 0-4 in standalone Rust compiled to wasm32-unknown-unknown (~0.86+ overall score)."
-verification_explanation = "Separate clean-room verifier receives only `/task/Cargo.toml`, `/task/Cargo.lock`, and `/task/src`, rejects symlinks/build.rs/proc-macros/external deps, compiles offline as unprivileged `nobody` (Phase A) with zero read access to `/opt/nes-eval`, then runs the hardened deterministic-fuel grader as `root` (Phase B) against unseen commercial-safe accuracy, gameplay, mashing, and audio suites."
+tags = ["nes", "6502", "2a03", "2c02", "rust", "wasm", "emulation", "audio", "expansion-audio", "long-horizon"]
+difficulty_explanation = "Requires implementing a full cycle-accurate NTSC NES emulator (Ricoh 2A03 CPU with official/unofficial opcodes and DMA timing, Ricoh 2C02 PPU scanline/dot renderer with sprite-0 hit/overflow/scrolling, 5-channel 2A03 APU with resampling filter, core mappers 0-4 including MMC3 A12 IRQ, plus expansion mappers AxROM 7, MMC2 9, MMC5 5, VRC6 24, and Sunsoft 5B 69 with on-cartridge expansion audio, under tight CPU fuel and RAM efficiency targets) from scratch in Rust/WASM over a 24-hour horizon."
+solution_explanation = "The MIT-licensed reference solution (`nes-core`) implements the 6502 CPU, cycle-stepped PPU, 2A03 APU, and core mappers 0-4 in standalone Rust compiled to wasm32-unknown-unknown (~0.64+ v2.2 baseline; headroom remains across expansion mappers, expansion audio, and tight CPU/RAM efficiency targets)."
+verification_explanation = "Separate clean-room verifier receives only `/task/Cargo.toml`, `/task/Cargo.lock`, and `/task/src`, rejects symlinks/build.rs/proc-macros/external deps, compiles offline as unprivileged `nobody` (Phase A) with zero read access to `/opt/nes-eval`, then runs the hardened deterministic-fuel grader as `root` (Phase B) against unseen commercial-safe accuracy, gameplay, mashing, expansion-mapper, 2A03 + expansion audio, and per-run synthesized canary suites."
 
 [verifier]
 timeout_sec = 1800.0

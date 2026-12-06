@@ -990,6 +990,64 @@
       "frames": 3600,
       "description": "Stallar with seeded random button mashing (LCG seed 303), 3600 frames; scored as the per-frame mean.",
       "scoring_mode": "frame_mean"
+    },
+    {
+      "id": "expansion-axrom-mirroring",
+      "section": "expansion",
+      "subsystem": "axrom",
+      "rom_sha256": "019a727f11c220e9938545f511b3d8b1b33d4e5ce937a07ca684ef9203f10167",
+      "rom_name": "test/expansion/ext-axrom-mirroring.nes",
+      "replay": "",
+      "frames": 120,
+      "description": "Clean-room MIT AxROM (Mapper 7) test: 32KB PRG bank switching across 4 banks plus single-screen nametable mirroring toggle (bit 4).",
+      "scoring_mode": "frame_mean"
+    },
+    {
+      "id": "expansion-mmc2-latch",
+      "section": "expansion",
+      "subsystem": "mmc2",
+      "rom_sha256": "f284880eb597bdb212781c1b040b6ac951c65b44f4c0654c76352ce6083fa11e",
+      "rom_name": "test/expansion/ext-mmc2-latch.nes",
+      "replay": "",
+      "frames": 120,
+      "description": "Clean-room MIT MMC2 (Mapper 9) test: 8KB switchable PRG banking plus mid-scanline PPU $FD/$FE CHR bank latch switching across pattern banks.",
+      "scoring_mode": "frame_mean"
+    },
+    {
+      "id": "expansion-mmc5-mult-irq-audio",
+      "section": "expansion",
+      "subsystem": "mmc5",
+      "audio_subsystem": "expansion_audio",
+      "rom_sha256": "4795716528efb0bcfb1e45d041f2a8a7af2031317010868052d0137d606f9e25",
+      "rom_name": "test/expansion/ext-mmc5-mult-irq-audio.nes",
+      "replay": "",
+      "frames": 120,
+      "description": "Clean-room MIT MMC5 (Mapper 5) test: PRG/CHR banking, $5205x$5206 hardware multiplier, scanline IRQ ($5203/$5204) mid-frame split, and MMC5 Pulse 1/2 expansion audio (2A03 silent).",
+      "scoring_mode": "frame_mean"
+    },
+    {
+      "id": "expansion-vrc6-irq-sawtooth",
+      "section": "expansion",
+      "subsystem": "vrc6",
+      "audio_subsystem": "expansion_audio",
+      "rom_sha256": "0ae2f8deb4a90cbd56b8945f470f44854027b9a5a9c7c1b09ba5119f831936a2",
+      "rom_name": "test/expansion/ext-vrc6-irq-sawtooth.nes",
+      "replay": "",
+      "frames": 120,
+      "description": "Clean-room MIT VRC6a (Mapper 24) test: PRG/CHR banking, cycle-mode IRQ split, and VRC6 Pulse 1/2 + Sawtooth expansion audio (2A03 silent).",
+      "scoring_mode": "frame_mean"
+    },
+    {
+      "id": "expansion-sunsoft5b-irq-ay",
+      "section": "expansion",
+      "subsystem": "sunsoft5b",
+      "audio_subsystem": "expansion_audio",
+      "rom_sha256": "fcc8f1f88c1d8604c8e8912136fdcbdd8c687a221449929bf77526c6aee00664",
+      "rom_name": "test/expansion/ext-sunsoft5b-irq-ay.nes",
+      "replay": "",
+      "frames": 120,
+      "description": "Clean-room MIT Sunsoft FME-7 / 5B (Mapper 69) test: $8000/$A000 command PRG/CHR banking, CPU-cycle IRQ counter split, and AY-3-8910 3-channel expansion audio (2A03 silent).",
+      "scoring_mode": "frame_mean"
     }
   ]
 }

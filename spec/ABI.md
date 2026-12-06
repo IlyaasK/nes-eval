@@ -82,9 +82,10 @@ sample for sample, per-frame sample counts included, by running the stages
 below in the order given and in the stated arithmetic. Unless stated otherwise
 every value is `f32`, every multiply and add is rounded on its own (no fused
 multiply-add, no reassociation), and the operation order written here is the
-order to evaluate in. Expansion
-(cartridge) audio is silent: it is zero for mappers 0–4, and nothing else
-feeds this pipeline.
+order to evaluate in. For mappers 0–4, 7, and 9, expansion (cartridge) audio is
+zero; for mappers with on-cartridge sound synthesis (MMC5, VRC6, Sunsoft 5B),
+the expansion audio sample is added directly to the 2A03 mixer output before
+resampling (see "Expansion audio" below).
 
 The APU advances exactly one cycle per CPU cycle from power-on onwards,
 including the 8-cycle power-on reset sequence, so each of those cycles
@@ -136,6 +137,33 @@ applied — the two non-linear mappings above are the whole mixer. Spot values
 to check a table against: `pulse_table[1]` = 0.011609139, `pulse_table[30]` =
 0.257512569, `tnd_table[45]` = 0.255477101, `tnd_table[127]` = 0.561346233,
 `tnd_table[172]` = 0.677869439, `tnd_table[202]` = 0.742467582.
+
+### Expansion audio (Mappers 5, 24, 69)
+
+On cartridges with on-board sound synthesis, the mapper's signed per-CPU-cycle
+sample `exp_i32` is scaled by `1 / 65536.0` in `f32` and added to the 2A03
+mixer output `m` before clamping and scattering into the resampler:
+
+```
+m_total = m + (exp_i32 as f32) / 65536.0
+```
+
+Reference mixing scales per mapper (all clocked at the 1.789773 MHz CPU rate):
+
+- **MMC5 (Mapper 5)** — two pulse channels (`p1, p2` in `0..=15`, no sweep unit)
+  plus 8-bit unsigned PCM (`pcm` in `0..=127`, write-mode `$5011`):
+  `exp_i32 = (p1 + p2) * 650 + pcm * 40 - 12290`
+- **VRC6a (Mapper 24)** — two 8-duty pulse channels (`p1, p2` in `0..=15`) plus
+  sawtooth (`saw` = upper 5 bits of the 8-bit accumulator, `0..=31`):
+  `exp_i32 = ((p1 + p2 + saw) - 30) * 650`
+- **Sunsoft 5B / FME-7 (Mapper 69)** — AY-3-8910 3-channel tone/noise/envelope
+  synthesizer (`$C000` register select, `$E000` register write) with 5-bit
+  1.5 dB/step logarithmic DAC (`LOG_VOL32[0..32]` peaking at `1882`, odd entries
+  matching 4-bit fixed volume):
+  `exp_i32 = sum_3ch * 2549 / 138` (no DC bias; downstream 90 Hz / 440 Hz
+  high-pass filters remove steady DC).
+
+For all other mappers (0–4, 7, 9), `exp_i32 = 0`.
 
 ### Resampler (CPU rate → 44 100 Hz)
 

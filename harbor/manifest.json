@@ -1,16 +1,16 @@
 {
   "schema_version": "1.4",
   "task_name": "ilyaask/nes-eval",
-  "task_version": "2.1.0",
+  "task_version": "2.2.0",
   "verifier_mode": "separate-two-phase-nobody+synthesized-canaries",
   "provenance": {
     "harbor_lint_default_findings": 0,
     "nop_reward": 0.0,
-    "oracle_reward": 0.862187,
+    "oracle_reward": 0.683231,
     "oracle_canary_video": 1.0,
-    "grader_main_sha256": "d35bc57abd967d758922544b46ecb0fad9458faf9acab8682f708e34b21f83bd",
+    "grader_main_sha256": "646ae97085ef1ce6c485232e961d7b9ba8df3b269b237d6a2cec66f66952b212",
     "canary_rs_sha256": "9d943efd1d4f322d8fef9f208185c0cc0809059c06deb5febc6046f43b129dfd",
-    "corpus_config_sha256": "915834425ae707e5fbe3ac70bc5dc3b4befddd36528a2db0717946cff5b4229b"
+    "corpus_config_sha256": "6601902a817f906b7eac384d47d45b5d4fa02ca9432c26fa1f8842e095d7c26d"
   },
   "file_count": 14,
   "files": {
@@ -23,8 +23,8 @@
       "bytes": 1508
     },
     "nes-eval/instruction.md": {
-      "sha256": "b0eae2fbde8b7d7b5a470117749455dce38b0d52b71402298f55a9b91f4496a6",
-      "bytes": 3101
+      "sha256": "d6f64cbc4e8867edaebf0f957dfc72379742a645cb67dce1942c6474e4bc152f",
+      "bytes": 3780
     },
     "nes-eval/solution/nes-core/Cargo.toml": {
       "sha256": "bce9af96cb39cc300880e72a1d7722b277380ec8d69a330bca4e479c0a2f9bf8",
@@ -59,12 +59,12 @@
       "bytes": 1426
     },
     "nes-eval/task.toml": {
-      "sha256": "c43697b2e915583ea8ac9a6c3419b0adcd2d51b234d72f6a395f44af071557d7",
-      "bytes": 2272
+      "sha256": "272b0ec0fa5942120d4f333f9401e74de6da9e81d956a63b6c00edf687efcc62",
+      "bytes": 2609
     },
     "nes-eval/tests/test.sh": {
-      "sha256": "c45bb616815d72e49c180046798a7826f6236f8e4c108867eb2f7b77335eb11b",
-      "bytes": 16673
+      "sha256": "90a3665ca513a6a02d50b080e697f120db2a313c0b79d12190e677a897ca2c80",
+      "bytes": 16695
     },
     "trial-analysis.toml": {
       "sha256": "a7a31da2ca01a983e0ee3f5577f809b658009a6b260bf3a27c867e96ca7e0c53",

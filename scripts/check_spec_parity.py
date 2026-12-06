@@ -45,10 +45,11 @@ def main():
     gy = (ROOT / "corpus/grader.yaml").read_text(encoding="utf-8")
     rs = (ROOT / "harness/grader/src/main.rs").read_text(encoding="utf-8")
     for sec, wt in (
-        ("procedural", "0.20"),
-        ("replay", "0.20"),
-        ("heldout", "0.20"),
-        ("mashing", "0.20"),
+        ("procedural", "0.17"),
+        ("replay", "0.17"),
+        ("heldout", "0.17"),
+        ("mashing", "0.17"),
+        ("expansion", "0.12"),
         ("audio", "0.10"),
         ("efficiency", "0.10"),
     ):
@@ -66,7 +67,7 @@ def main():
         for e in errs:
             print(f"FAIL: {e}", file=sys.stderr)
         sys.exit(1)
-    print("OK: NES Eval v2.1 spec/doc/code parity & METR 43x opacity verified.")
+    print("OK: NES Eval v2.2 spec/doc/code parity & METR 43x opacity verified.")
 
 
 if __name__ == "__main__":

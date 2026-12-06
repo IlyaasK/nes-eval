@@ -63,11 +63,12 @@ struct GraderConfig {
     ram_target_bytes: Option<u64>,
 }
 
-const SECTION_ORDER: [&str; 6] = [
+const SECTION_ORDER: [&str; 7] = [
     "procedural",
     "replay",
     "heldout",
     "mashing",
+    "expansion",
     "audio",
     "efficiency",
 ];
@@ -76,10 +77,11 @@ impl Default for GraderConfig {
     /// Keep these in sync with `corpus/grader.yaml`.
     fn default() -> Self {
         let sw = [
-            ("procedural", 0.20),
-            ("replay", 0.20),
-            ("heldout", 0.20),
-            ("mashing", 0.20),
+            ("procedural", 0.17),
+            ("replay", 0.17),
+            ("heldout", 0.17),
+            ("mashing", 0.17),
+            ("expansion", 0.12),
             ("audio", 0.10),
             ("efficiency", 0.10),
         ]
@@ -94,8 +96,8 @@ impl Default for GraderConfig {
             section_weights: sw,
             subsystem_weights: BTreeMap::new(),
             efficiency_section: "replay".into(),
-            cpu_target_fuel_per_frame: None,
-            ram_target_bytes: None,
+            cpu_target_fuel_per_frame: Some(300_000.0),
+            ram_target_bytes: Some(8_912_896),
         }
     }
 }

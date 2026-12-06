@@ -3,7 +3,7 @@
 
 Stamps exact SHA-256 digests and byte lengths for every file under `harbor/nes-eval/`
 and `harbor/trial-analysis.toml` (rejecting symlinks), `schema_version = "1.4"`, and
-verified Harbor calibration provenance (`nop` = 0.0, `oracle` = 0.862187, canary ROMs).
+verified Harbor calibration provenance (`nop` = 0.0, `oracle` = 0.683231, canary ROMs).
 
 Usage:
   python3 scripts/verify_manifest.py           # verify (CI mode, exits non-zero on drift)
@@ -73,12 +73,12 @@ def build_manifest() -> dict[str, object]:
     return {
         "schema_version": "1.4",
         "task_name": (task_toml.get("task") or {}).get("name", "ilyaask/nes-eval"),
-        "task_version": (task_toml.get("task") or {}).get("version", "2.1.0"),
+        "task_version": (task_toml.get("task") or {}).get("version", "2.2.0"),
         "verifier_mode": "separate-two-phase-nobody+synthesized-canaries",
         "provenance": {
             "harbor_lint_default_findings": 0,
             "nop_reward": 0.0,
-            "oracle_reward": 0.862187,
+            "oracle_reward": 0.683231,
             "oracle_canary_video": 1.0,
             "grader_main_sha256": grader_sha,
             "canary_rs_sha256": canary_sha,

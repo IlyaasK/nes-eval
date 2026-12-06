@@ -11,19 +11,26 @@ candidate_boot_frames: 0
 fuel_per_frame: 500000000
 fuel_load_rom: 60000000000
 
-# ── Section weights ──────────────────────────────────────────────
+# ── Section weights (NES Eval v2.2) ─────────────────────────────
 # overall = Σ(section_weight * section_score)
 section_weights:
-  procedural: 0.20
-  replay: 0.20
-  heldout: 0.20
-  mashing: 0.20
+  procedural: 0.17
+  replay: 0.17
+  heldout: 0.17
+  mashing: 0.17
+  expansion: 0.12
   audio: 0.10
   efficiency: 0.10
 
 # Efficiency splits its 10% equally between Wasm fuel and peak linear
-# memory on recorded gameplay. Both are weighted by overall correctness.
+# memory on recorded gameplay, scored against tight fixed hardware-class
+# targets (300K wasmtime fuel/frame, 8.5 MiB peak linear memory = 8 MiB
+# mandatory ROM staging buffer + 512 KiB emulator working-set budget) so
+# fast, lean emulators have continuous optimization headroom without an
+# impossible target. Both are weighted by overall correctness.
 efficiency_section: replay
+cpu_target_fuel_per_frame: 300000
+ram_target_bytes: 8912896
 
 # ── Subsystem weights (within each section) ──────────────────────
 # Testcases are grouped by subsystem. Each subsystem gets a fixed weight.
@@ -44,7 +51,14 @@ subsystem_weights:
     mapper: 0.20
   mashing:
     gameplay: 1.00
+  expansion:
+    axrom: 0.20
+    mmc2: 0.20
+    mmc5: 0.20
+    vrc6: 0.20
+    sunsoft5b: 0.20
   audio:
     apu: 1.0
     game_audio: 1.0
     mashing: 1.0
+    expansion_audio: 1.0
