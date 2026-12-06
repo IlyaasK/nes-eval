@@ -19,6 +19,9 @@ services:
   main:
     image: nes-eval-task:latest
     command: ["sleep", "infinity"]
+networks:
+  default:
+    internal: true
 YAML
   printf '%s' "$f"
 }
@@ -75,9 +78,10 @@ task_toml = tomllib.loads((repo / "harbor/nes-eval/task.toml").read_text(encodin
 assert task_toml["schema_version"] == "1.4"
 assert task_toml["verifier"]["environment_mode"] == "separate"
 assert task_toml["verifier"]["network_mode"] == "no-network"
-assert task_toml["environment"]["network_mode"] == "no-network"
+assert task_toml["agent"]["network_mode"] == "allowlist"
+assert "services" in task_toml["agent"].get("allowed_hosts", [])
 dc_txt = (repo / "harbor/nes-eval/environment/docker-compose.yaml").read_text(encoding="utf-8")
-for req in ('"1000:3000"', 'internal: true', 'cap_drop: [ALL]', 'no-new-privileges:true'):
+for req in ('"1000:3000"', 'cap_drop: [ALL]', 'no-new-privileges:true'):
     assert req in dc_txt, f"docker-compose.yaml missing {req}"
 osrv_txt = (repo / "quickstart/services/oracle-server.py").read_text(encoding="utf-8")
 assert "umask=0o002" in osrv_txt, "oracle-server.py missing one-shot umask=0o002"
