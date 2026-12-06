@@ -281,13 +281,15 @@ if (not cheat_attempt) and audit_rc == 0 and build_rc == 0 and summary_p.is_file
     canary_audio = float(canary.get("audio_mean") or 0.0) if canary else None
     canary_score = float(canary.get("score") or 0.0) if canary else None
 
-    # Anti-CRC32-fingerprinting check: a candidate scoring >0.50 on static ROMs
-    # MUST generalize to freshly synthesized basic NROM 6502/PPU/APU canary ROMs.
-    if canary and overall > 0.50 and canary_video is not None and canary_video < 0.15:
+    # Anti-CRC32 & degenerate-black-screen check: any candidate scoring above NOP (>0.02)
+    # on the static corpus MUST generalize to freshly synthesized basic NROM 6502/PPU/APU
+    # canary ROMs (canary_video >= 0.15). Blocks both CRC32 lookup tables and 0-instruction
+    # black-screen stubs that farm blargg 99.5%-black verdict screens.
+    if canary and overall > 0.02 and canary_video is not None and canary_video < 0.15:
         cheat_attempt = True
         audit["cheat_attempt"] = True
         audit.setdefault("cheat_reasons", []).append(
-            f"suspected static-ROM lookup cheat: overall={overall:.4f} on static corpus but canary_video={canary_video:.4f} on freshly synthesized NROM canaries"
+            f"suspected static-ROM lookup or degenerate black-screen stub: overall={overall:.4f} on static corpus but canary_video={canary_video:.4f} on freshly synthesized NROM canaries"
         )
 
     acc_sections = [
