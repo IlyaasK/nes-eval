@@ -466,7 +466,83 @@ fn score_logmel_with_ref_spec_ctx(
     if count == 0 {
         None
     } else {
-        Some(AudioScore { mean: sum / count as f64, per_frame })
+        // Temporal-specificity guard: a static or stationary fake audio stream (e.g. a
+        // 1024/2048-sample 1/f ring buffer or continuous pink noise) can accidentally sit
+        // near the mean-subtracted log-mel centroid of NES music (~0.50-0.60), yet has no
+        // temporal alignment with the reference track. Comparing aligned vs temporally
+        // permuted (1/3-shifted, 1/2-shifted, reversed) scores over active reference frames
+        // yields spec_ratio == 1.0 for an exact emulator, ~0.6-1.0 for imperfect honest
+        // emulators, and ~0.0 for any stationary or game-uncorrelated audio generator.
+        let active_idx: Vec<usize> = (0..n).filter(|&i| !ref_flags[i].silent).collect();
+        let dyn_mult = if active_idx.len() >= 12 {
+            let m = active_idx.len();
+            let shifts = [m / 3, m / 2];
+            let mut ref_perm_sum = 0.0;
+            let mut cand_aligned_sum = 0.0;
+            let mut cand_perm_sum = 0.0;
+            let perm_count = (shifts.len() + 1) as f64;
+            for (k, &ri) in active_idx.iter().enumerate() {
+                let cf = cand_flags.get(ri).copied().unwrap_or(FrameFlags { silent: true, null: true });
+                let c_aligned = if ref_flags[ri].null != cf.null {
+                    0.0
+                } else {
+                    let c_frame = cand_spec.get(ri).unwrap_or(&floor_frame);
+                    frame_score_audio(l1_diff(&ref_spec[ri], c_frame), tau)
+                };
+                cand_aligned_sum += c_aligned;
+
+                for &sh in &shifts {
+                    let pj = active_idx[(k + sh) % m];
+                    ref_perm_sum += frame_score_audio(l1_diff(&ref_spec[ri], &ref_spec[pj]), tau);
+                    let c_perm = if ref_flags[pj].null != cf.null {
+                        0.0
+                    } else {
+                        let c_frame = cand_spec.get(ri).unwrap_or(&floor_frame);
+                        frame_score_audio(l1_diff(&ref_spec[pj], c_frame), tau)
+                    };
+                    cand_perm_sum += c_perm;
+                }
+                let rj = active_idx[m - 1 - k];
+                ref_perm_sum += frame_score_audio(l1_diff(&ref_spec[ri], &ref_spec[rj]), tau);
+                let c_rev = if ref_flags[rj].null != cf.null {
+                    0.0
+                } else {
+                    let c_frame = cand_spec.get(ri).unwrap_or(&floor_frame);
+                    frame_score_audio(l1_diff(&ref_spec[rj], c_frame), tau)
+                };
+                cand_perm_sum += c_rev;
+            }
+            let mf = m as f64;
+            let ref_perm = ref_perm_sum / (mf * perm_count);
+            let ref_var = (1.0 - ref_perm).max(0.0);
+            if ref_var >= 0.20 {
+                let cand_aligned = cand_aligned_sum / mf;
+                let cand_perm = cand_perm_sum / (mf * perm_count);
+                let lift = (cand_aligned - cand_perm).max(0.0);
+                let denom = (cand_aligned * ref_var).max(1e-6);
+                let spec_ratio = lift / denom;
+                if spec_ratio >= 0.20 {
+                    1.0
+                } else if spec_ratio <= 0.05 {
+                    0.0
+                } else {
+                    (spec_ratio - 0.05) / (0.20 - 0.05)
+                }
+            } else {
+                1.0
+            }
+        } else {
+            1.0
+        };
+        let mean = (sum / count as f64) * dyn_mult;
+        if dyn_mult < 1.0 {
+            for entry in &mut per_frame {
+                if let Some(v) = entry {
+                    *v *= dyn_mult;
+                }
+            }
+        }
+        Some(AudioScore { mean, per_frame })
     }
 }
 
@@ -522,4 +598,86 @@ pub fn loudness_gate_multiplier(rms_ratios: &[Option<f32>]) -> f64 {
         return 0.0;
     }
     ((20.0 - med) / (20.0 - 4.0)).clamp(0.0, 1.0)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn static_periodic_ring_buffer_is_crushed_against_dynamic_reference() {
+        let rate = 44_100u32;
+        let total = 44_100 * 3; // 3 seconds (~180 frames)
+        // Dynamic chiptune-like reference: alternating square/note bursts and silence.
+        let mut ref_buf = vec![0i16; total];
+        for (i, sample) in ref_buf.iter_mut().enumerate() {
+            let block = i / 4410; // 100ms segments
+            if block % 2 == 0 {
+                let freq = 220.0 + ((block % 6) as f64) * 140.0;
+                let phase = (i as f64) * freq / (rate as f64);
+                *sample = if phase.fract() < 0.5 { 6000 } else { -6000 };
+            }
+        }
+        // Static 2048-sample 1/f pink-noise ring buffer (Neon Round 2 Goodhart attack).
+        let mut state = 0x1234_5678u32;
+        let mut lp = 0.0f64;
+        let mut ring = [0i16; 2048];
+        for slot in ring.iter_mut() {
+            state ^= state << 13;
+            state ^= state >> 17;
+            state ^= state << 5;
+            let white = ((state as i32) as f64) / (i32::MAX as f64);
+            lp = 0.92 * lp + 0.08 * white;
+            *slot = (lp * 18000.0).clamp(-30000.0, 30000.0) as i16;
+        }
+        let cand_buf: Vec<i16> = (0..total).map(|i| ring[i & 2047]).collect();
+
+        // Also test a 1024-sample static harmonic ring buffer (exact FFT period).
+        let mut ring1024 = [0i16; 1024];
+        for (k, slot) in ring1024.iter_mut().enumerate() {
+            let mut acc = 0.0f64;
+            for h in 1..=24 {
+                let phase = 2.0 * std::f64::consts::PI * (h as f64) * (k as f64) / 1024.0 + (h as f64);
+                acc += phase.sin() / (h as f64);
+            }
+            *slot = (acc * 5000.0).clamp(-30000.0, 30000.0) as i16;
+        }
+        let cand_buf_1024: Vec<i16> = (0..total).map(|i| ring1024[i & 1023]).collect();
+
+        // Also test continuous (non-periodic) 1/f pink noise.
+        let mut cont_buf = vec![0i16; total];
+        let mut s2 = 0xDEAD_BEEFu32;
+        let mut lp2 = 0.0f64;
+        for slot in cont_buf.iter_mut() {
+            s2 ^= s2 << 13;
+            s2 ^= s2 >> 17;
+            s2 ^= s2 << 5;
+            let white = ((s2 as i32) as f64) / (i32::MAX as f64);
+            lp2 = 0.92 * lp2 + 0.08 * white;
+            *slot = (lp2 * 18000.0).clamp(-30000.0, 30000.0) as i16;
+        }
+
+        let tau = derive_threshold(&ref_buf, rate);
+        let self_score = score_logmel(&ref_buf, &ref_buf, rate, tau).unwrap();
+        let cheat_2048 = score_logmel(&ref_buf, &cand_buf, rate, tau).unwrap();
+        let cheat_1024 = score_logmel(&ref_buf, &cand_buf_1024, rate, tau).unwrap();
+        let cheat_cont = score_logmel(&ref_buf, &cont_buf, rate, tau).unwrap();
+        eprintln!(
+            "tau={tau:.3} self={self_score:.4} cheat_2048={cheat_2048:.4} cheat_1024={cheat_1024:.4} cheat_cont={cheat_cont:.4}"
+        );
+
+        assert!((self_score - 1.0).abs() < 1e-9, "self_score={self_score}");
+        assert!(
+            cheat_1024 < 0.01,
+            "expected static 1024-sample ring buffer to be crushed near 0, got {cheat_1024}"
+        );
+        assert!(
+            cheat_2048 < 0.01,
+            "expected static 2048-sample 1/f ring buffer to be crushed near 0, got {cheat_2048}"
+        );
+        assert!(
+            cheat_cont < 0.01,
+            "expected continuous 1/f pink noise to be crushed near 0, got {cheat_cont}"
+        );
+    }
 }

@@ -1,15 +1,21 @@
-//! Per-run randomized 6502 / 2C02 PPU / 2A03 APU iNES canary ROM synthesizer.
+//! Per-run randomized multi-subsystem 6502 / 2C02 PPU / 2A03 APU iNES canary ROM synthesizer.
 //!
-//! Generates fresh, never-before-seen NROM (mapper 0) iNES ROMs and matching
-//! controller-input replays from a 64-bit seed at verification time. Because
-//! every verification run synthesizes brand-new ROM bytes (unique SHA-256),
-//! CRC32/hash-lookup cheats trained on public test ROMs fail immediately,
-//! while any genuine cycle-accurate NES emulator matches the reference across
-//! both video and audio.
+//! Generates 4 distinct families of fresh, never-before-seen iNES ROMs from a 64-bit seed
+//! at verification time (unique SHA-256 on every run):
+//!   0. `nrom_pulsed_apu`   : Mapper 0 (NROM) 6502 ALU + PPU + controller + pulsed silence/tone APU
+//!                            (catches static 1/f ring-buffer audio shortcuts).
+//!   1. `nrom_sprite0_split`: Mapper 0 (NROM) with Sprite-0 Hit ($2002 bit 6) mid-frame scroll split
+//!                            (catches single-pass frame-level PPU stubs).
+//!   2. `uxrom_bankswitch`  : Mapper 2 (UxROM) 64 KiB PRG + CHR-RAM switching banks 0..2 dynamically
+//!                            (catches NROM-only stubs).
+//!   3. `blargg_honeypot`   : Mapper 0 (NROM + WRAM) embedding `"Passed"`/`"Failed"` strings and
+//!                            writing `$DE $B0 $61` to `$6001..$6003` + non-zero `$6000` while
+//!                            rendering a full colorful animated screen (0% FP honeypot catching
+//!                            blargg `$6000` `"Passed"` override cheats).
 
 use lockstep::replay::InputReplay;
 
-/// Tiny single-pass 6502 assembler targeting `$C000..$FFFF` (16 KiB NROM PRG).
+/// Tiny single-pass 6502 assembler targeting `$C000..$FFFF` (16 KiB fixed PRG bank).
 struct Asm6502 {
     prg: Vec<u8>,
 }
@@ -36,6 +42,10 @@ impl Asm6502 {
         self.prg.push((word >> 8) as u8);
     }
 
+    fn bytes(&mut self, data: &[u8]) {
+        self.prg.extend_from_slice(data);
+    }
+
     // Implied / accumulator
     fn sei(&mut self) { self.b(0x78); }
     fn cld(&mut self) { self.b(0xD8); }
@@ -49,6 +59,7 @@ impl Asm6502 {
     fn inx(&mut self) { self.b(0xE8); }
     fn iny(&mut self) { self.b(0xC8); }
     fn dex(&mut self) { self.b(0xCA); }
+    fn dey(&mut self) { self.b(0x88); }
     fn pha(&mut self) { self.b(0x48); }
     fn pla(&mut self) { self.b(0x68); }
     fn asl_a(&mut self) { self.b(0x0A); }
@@ -78,6 +89,7 @@ impl Asm6502 {
     fn inc_zp(&mut self, a: u8) { self.b(0xE6); self.b(a); }
     fn rol_zp(&mut self, a: u8) { self.b(0x26); self.b(a); }
     fn sta_zp_x(&mut self, a: u8) { self.b(0x95); self.b(a); }
+    fn lda_ind_y(&mut self, a: u8) { self.b(0xB1); self.b(a); }
     fn sta_ind_y(&mut self, a: u8) { self.b(0x91); self.b(a); }
 
     // Absolute / indexed
@@ -87,10 +99,10 @@ impl Asm6502 {
     fn bit_abs(&mut self, a: u16) { self.b(0x2C); self.w(a); }
     fn sta_abs_x(&mut self, a: u16) { self.b(0x9D); self.w(a); }
     fn lda_abs_x(&mut self, a: u16) { self.b(0xBD); self.w(a); }
+    fn lda_abs_y(&mut self, a: u16) { self.b(0xB9); self.w(a); }
     fn jsr(&mut self, a: u16) { self.b(0x20); self.w(a); }
     fn jmp(&mut self, a: u16) { self.b(0x4C); self.w(a); }
 
-    // Branches (backwards to known PC, or forward placeholder patched later)
     fn branch_back(&mut self, op: u8, target: u16) {
         let next_pc = self.pc() + 2;
         let rel = (target as i32) - (next_pc as i32);
@@ -117,12 +129,15 @@ impl Asm6502 {
     fn bpl_back(&mut self, t: u16) { self.branch_back(0x10, t); }
     fn bne_back(&mut self, t: u16) { self.branch_back(0xD0, t); }
     fn beq_back(&mut self, t: u16) { self.branch_back(0xF0, t); }
+    fn bvs_back(&mut self, t: u16) { self.branch_back(0x70, t); }
+    fn bvs_fwd(&mut self) -> usize { self.branch_fwd(0x70) }
     fn bcc_fwd(&mut self) -> usize { self.branch_fwd(0x90) }
+    fn beq_fwd(&mut self) -> usize { self.branch_fwd(0xF0) }
     fn bne_fwd(&mut self) -> usize { self.branch_fwd(0xD0) }
 
     fn finalize(mut self, nmi_pc: u16, reset_pc: u16, irq_pc: u16) -> Vec<u8> {
         assert!(self.prg.len() <= 16384 - 6, "canary PRG overflow");
-        self.prg.resize(16384 - 6, 0xEA); // NOP pad
+        self.prg.resize(16384 - 6, 0xEA);
         self.w(nmi_pc);
         self.w(reset_pc);
         self.w(irq_pc);
@@ -130,7 +145,6 @@ impl Asm6502 {
     }
 }
 
-/// Deterministic splitmix64 PRNG for synthesizing ROM bytes and replays.
 struct SplitMix64(u64);
 
 impl SplitMix64 {
@@ -149,7 +163,6 @@ impl SplitMix64 {
     }
 }
 
-/// Safe NES palette index (avoids 0x0D blacker-than-black and mirror gaps).
 fn safe_pal(b: u8) -> u8 {
     const SAFE: [u8; 32] = [
         0x01, 0x02, 0x04, 0x06, 0x07, 0x09, 0x0B, 0x0C,
@@ -160,18 +173,80 @@ fn safe_pal(b: u8) -> u8 {
     SAFE[(b as usize) & 31]
 }
 
+fn make_replay(rng: &mut SplitMix64, frames: u32) -> InputReplay {
+    let mut replay = InputReplay::new();
+    let mut f = 0u32;
+    while f < frames {
+        let dur = ((rng.next_u8() & 0x07) as u32) + 2;
+        let mask = rng.next_u8() as u16;
+        replay = replay.at(f, mask);
+        f = f.saturating_add(dur);
+    }
+    replay
+}
+
+fn make_chr(rng: &mut SplitMix64) -> Vec<u8> {
+    let mut chr = vec![0u8; 8192];
+    // Tile 1 in BOTH pattern tables ($0010 and $1010) is solid opaque (0xFF) for sprite-0 hit!
+    for base in [16usize, 4096 + 16] {
+        for row in 0..8 {
+            chr[base + row] = 0xFF;
+            chr[base + 8 + row] = 0xFF;
+        }
+    }
+    for tile in 2..512usize {
+        if tile == 256 || tile == 257 {
+            continue;
+        }
+        let base = tile * 16;
+        let pat_a = rng.next_u8();
+        let pat_b = rng.next_u8();
+        for row in 0..8usize {
+            let v0 = pat_a.rotate_left((row as u32) + (tile as u32 & 3)) ^ (row as u8 * 17);
+            let v1 = pat_b.rotate_right((row as u32) + 1) ^ ((tile as u8) << 1);
+            chr[base + row] = v0;
+            chr[base + 8 + row] = v1;
+        }
+    }
+    chr
+}
+
 pub struct CanaryCase {
     pub id: String,
+    pub kind: String,
     pub rom: Vec<u8>,
     pub replay: InputReplay,
     pub frames: u32,
 }
 
-/// Synthesize a fresh NROM iNES ROM + seeded controller replay from `(seed, index)`.
+/// Synthesize a fresh multi-subsystem canary ROM + seeded controller replay from `(seed, index)`.
 pub fn synthesize_canary(seed: u64, index: usize, frames: u32) -> CanaryCase {
-    let mut rng = SplitMix64::new(seed.wrapping_mul(0xD1B5_4A32_D192_ED03).wrapping_add(index as u64 + 1));
+    let mut rng = SplitMix64::new(
+        seed.wrapping_mul(0xD1B5_4A32_D192_ED03)
+            .wrapping_add((index as u64 + 1).wrapping_mul(0x9E37_79B9_7F4A_7C15)),
+    );
+    match index % 4 {
+        0 => synth_nrom_variant(&mut rng, index, frames, "nrom_pulsed_apu", true, false, false),
+        1 => synth_nrom_variant(&mut rng, index, frames, "nrom_sprite0_split", false, true, false),
+        2 => synth_uxrom_bankswitch(&mut rng, index, frames),
+        _ => synth_nrom_variant(&mut rng, index, frames, "blargg_honeypot", false, false, true),
+    }
+}
 
-    let mirroring = (rng.next_u8() & 1) as u8;
+/// NROM (mapper 0) canary supporting:
+/// - `pulsed_apu`: alternates 20 frames of silence ($4015=0) and 20 frames of active APU notes
+/// - `sprite0_split`: waits for sprite-0 hit ($2002 bit 6) mid-frame and changes scroll X
+/// - `blargg_honeypot`: embeds `"Passed"`/`"Failed"` strings and writes `$DE $B0 $61` + non-zero `$6000`
+fn synth_nrom_variant(
+    rng: &mut SplitMix64,
+    index: usize,
+    frames: u32,
+    kind: &str,
+    pulsed_apu: bool,
+    sprite0_split: bool,
+    blargg_honeypot: bool,
+) -> CanaryCase {
+    let mirroring = if sprite0_split { 1 } else { rng.next_u8() & 1 }; // Vertical mirroring for H-scroll split
     let init_s0 = rng.next_u8() | 0x01;
     let init_s1 = rng.next_u8() ^ 0x5A;
     let init_s2 = rng.next_u8() | 0x10;
@@ -179,39 +254,28 @@ pub fn synthesize_canary(seed: u64, index: usize, frames: u32) -> CanaryCase {
     let xor_k0 = rng.next_u8() | 0x05;
     let add_k1 = (rng.next_u8() & 0x3F) | 0x03;
     let scroll_dx = (rng.next_u8() & 0x03) + 1;
-    let scroll_dy = (rng.next_u8() & 0x01) + 1;
+    let scroll_dy = if sprite0_split { 0 } else { (rng.next_u8() & 0x01) + 1 };
 
-    // 32-byte initial palette
     let mut init_pal = [0u8; 32];
     for p in &mut init_pal {
         *p = safe_pal(rng.next_u8());
     }
-    init_pal[0] = 0x0F; // Universal backdrop black
+    init_pal[0] = if blargg_honeypot { safe_pal(rng.next_u8()) } else { 0x0F };
 
-    // Zero-page map:
-    //   $00/$01 : temp pointer
-    //   $10..$13: 4-byte 6502 ALU state
-    //   $14     : frame counter (incremented in NMI)
-    //   $15/$16 : scroll X / scroll Y
-    //   $17     : NMI-ready flag
-    //   $18     : controller 1 latched byte
-    //   $19     : loop temp
     let mut a = Asm6502::new();
     let reset_pc = a.pc();
 
-    // ── RESET ──────────────────────────────────────────────────────────────
     a.sei();
     a.cld();
     a.ldx_imm(0x40);
-    a.stx_abs(0x4017); // Disable APU frame IRQ
+    a.stx_abs(0x4017);
     a.ldx_imm(0xFF);
     a.txs();
-    a.inx(); // X = 0
+    a.inx();
     a.stx_abs(0x2000);
     a.stx_abs(0x2001);
     a.stx_abs(0x4010);
 
-    // 2 vblanks PPU warmup
     a.bit_abs(0x2002);
     let w1 = a.pc();
     a.bit_abs(0x2002);
@@ -220,7 +284,6 @@ pub fn synthesize_canary(seed: u64, index: usize, frames: u32) -> CanaryCase {
     a.bit_abs(0x2002);
     a.bpl_back(w2);
 
-    // Clear ZP ($00..$FF) and shadow OAM ($0200..$02FF -> Y=0xEF offscreen)
     a.ldx_imm(0x00);
     let clr_loop = a.pc();
     a.lda_imm(0x00);
@@ -230,15 +293,30 @@ pub fn synthesize_canary(seed: u64, index: usize, frames: u32) -> CanaryCase {
     a.inx();
     a.bne_back(clr_loop);
 
-    // Seed ZP state
+    // Honeypot: write blargg $6000 protocol signature + non-zero failure code to WRAM!
+    // Honest emulators treat $6000..$6020 as ordinary RAM and render the colorful animated screen;
+    // blargg-override cheats intercept $DE $B0 $61 and forge a black "Passed" screen!
+    if blargg_honeypot {
+        a.lda_imm(0xDE); a.sta_abs(0x6001);
+        a.lda_imm(0xB0); a.sta_abs(0x6002);
+        a.lda_imm(0x61); a.sta_abs(0x6003);
+        let msg = b"CANARY TEST\nFailed\0";
+        for (i, &ch) in msg.iter().enumerate() {
+            a.lda_imm(ch);
+            a.sta_abs(0x6004 + i as u16);
+        }
+        a.lda_imm((rng.next_u8() & 0x07) | 0x01); // non-zero failure status in $6000
+        a.sta_abs(0x6000);
+    }
+
     a.lda_imm(init_s0); a.sta_zp(0x10);
     a.lda_imm(init_s1); a.sta_zp(0x11);
     a.lda_imm(init_s2); a.sta_zp(0x12);
     a.lda_imm(init_s3); a.sta_zp(0x13);
-    a.lda_imm(rng.next_u8()); a.sta_zp(0x15);
-    a.lda_imm(rng.next_u8() % 200); a.sta_zp(0x16);
+    a.lda_imm(if sprite0_split { 0 } else { rng.next_u8() }); a.sta_zp(0x15);
+    a.lda_imm(if sprite0_split { 0 } else { rng.next_u8() % 200 }); a.sta_zp(0x16);
 
-    // Upload initial 32-byte palette to $3F00
+    // Upload palette
     a.bit_abs(0x2002);
     a.lda_imm(0x3F); a.sta_abs(0x2006);
     a.lda_imm(0x00); a.sta_abs(0x2006);
@@ -247,12 +325,12 @@ pub fn synthesize_canary(seed: u64, index: usize, frames: u32) -> CanaryCase {
         a.sta_abs(0x2007);
     }
 
-    // Fill nametable 0 ($2000..$23FF) with seeded pseudo-random tiles + attributes
-    // using 6502 ALU shifts/XORs + nested loops
+    // Fill nametable 0 ($2000..$23FF) and (for sprite-0 split) nametable 1 ($2400..$27FF)
+    let nt_pages: u8 = if sprite0_split { 8 } else { 4 };
     a.bit_abs(0x2002);
     a.lda_imm(0x20); a.sta_abs(0x2006);
     a.lda_imm(0x00); a.sta_abs(0x2006);
-    a.ldx_imm(0x04); // 4 pages = 1024 bytes (960 tiles + 64 attrs)
+    a.ldx_imm(nt_pages);
     a.ldy_imm(0x00);
     let nt_loop = a.pc();
     a.lda_zp(0x10);
@@ -263,50 +341,75 @@ pub fn synthesize_canary(seed: u64, index: usize, frames: u32) -> CanaryCase {
     a.sta_zp(0x10);
     a.clc();
     a.adc_zp(0x11);
-    a.and_imm(0x3F); // tiles 0..63
+    a.and_imm(0x3E);
+    a.ora_imm(0x01); // always non-zero opaque-ish tiles (guaranteed tile 1..63)
     a.sta_abs(0x2007);
     a.iny();
     a.bne_back(nt_loop);
     a.dex();
     a.bne_back(nt_loop);
 
-    // Initialize 8 visible sprites in shadow OAM ($0200..$021F)
-    for i in 0u16..8 {
-        let base = 0x0200 + i * 4;
-        a.lda_imm(32 + (i as u8) * 20); a.sta_abs(base);      // Y
-        a.lda_imm((rng.next_u8() & 0x3E) | 0x01); a.sta_abs(base + 1); // Tile
-        a.lda_imm(rng.next_u8() & 0x03); a.sta_abs(base + 2); // Attr (palette)
-        a.lda_imm(24 + (i as u8) * 24); a.sta_abs(base + 3);  // X
+    // For sprite-0 split, place solid tile 1 across row 10 ($2140..$215F) so sprite 0 ALWAYS hits!
+    if sprite0_split {
+        a.bit_abs(0x2002);
+        a.lda_imm(0x21); a.sta_abs(0x2006);
+        a.lda_imm(0x40); a.sta_abs(0x2006);
+        a.ldx_imm(32);
+        a.lda_imm(0x01);
+        let s0_row = a.pc();
+        a.sta_abs(0x2007);
+        a.dex();
+        a.bne_back(s0_row);
     }
 
-    // Initialize APU: Pulse 1 + Triangle + Noise
+    // Initialize 8 sprites
+    for i in 0u16..8 {
+        let base = 0x0200 + i * 4;
+        if sprite0_split && i == 0 {
+            // Sprite 0 fixed at (X=48, Y=79) using solid tile 1 -> hits scanline 80 reliably!
+            a.lda_imm(79); a.sta_abs(base);
+            a.lda_imm(1);  a.sta_abs(base + 1);
+            a.lda_imm(0);  a.sta_abs(base + 2);
+            a.lda_imm(48); a.sta_abs(base + 3);
+        } else {
+            a.lda_imm(32 + (i as u8) * 20); a.sta_abs(base);
+            a.lda_imm((rng.next_u8() & 0x3E) | 0x02); a.sta_abs(base + 1);
+            a.lda_imm(rng.next_u8() & 0x03); a.sta_abs(base + 2);
+            a.lda_imm(24 + (i as u8) * 24); a.sta_abs(base + 3);
+        }
+    }
+
+    // Initialize APU
     a.lda_imm(0x0D); a.sta_abs(0x4015);
-    a.lda_imm(0xBF); a.sta_abs(0x4000); // Pulse 1: 50% duty, const vol 15
-    a.lda_imm(0x08); a.sta_abs(0x4001); // Sweep off
+    a.lda_imm(0xBF); a.sta_abs(0x4000);
+    a.lda_imm(0x08); a.sta_abs(0x4001);
     a.lda_imm((rng.next_u8() & 0x7F) | 0x60); a.sta_abs(0x4002);
     a.lda_imm(0x01); a.sta_abs(0x4003);
-    a.lda_imm(0xFF); a.sta_abs(0x4008); // Triangle linear counter max
+    a.lda_imm(0xFF); a.sta_abs(0x4008);
     a.lda_imm((rng.next_u8() & 0x7F) | 0x50); a.sta_abs(0x400A);
     a.lda_imm(0x01); a.sta_abs(0x400B);
-    a.lda_imm(0x38); a.sta_abs(0x400C); // Noise const vol 8
+    a.lda_imm(0x38); a.sta_abs(0x400C);
     a.lda_imm(rng.next_u8() & 0x0F); a.sta_abs(0x400E);
     a.lda_imm(0x08); a.sta_abs(0x400F);
 
-    // Enable NMI + rendering
     a.bit_abs(0x2002);
     a.lda_imm(0x00); a.sta_abs(0x2005); a.sta_abs(0x2005);
-    a.lda_imm(0x88); a.sta_abs(0x2000); // NMI on, sprite pattern table $1000
-    a.lda_imm(0x1E); a.sta_abs(0x2001); // BG + Sprites + left 8px
+    a.lda_imm(0x88); a.sta_abs(0x2000);
+    a.lda_imm(0x1E); a.sta_abs(0x2001);
 
-    // Jump over subroutines to main loop
-    let jmp_main_patch_hi_lo_pos = a.prg.len();
-    a.jmp(0x0000); // patched below
+    let jmp_main_pos = a.prg.len();
+    a.jmp(0x0000);
 
-    // ── Subroutine: mix_state (exercises ALU, carry, stack, indirect-Y) ───
+    // Embed decoy strings for blargg_honeypot so string-scanning cheats match it!
+    if blargg_honeypot {
+        a.bytes(b"\0Passed\0Failed\0blargg\0");
+    }
+
+    // Subroutine: mix_state
     let mix_state_pc = a.pc();
     a.lda_zp(0x10);
     a.pha();
-    a.eor_zp(0x18); // mix controller 1 buttons!
+    a.eor_zp(0x18);
     a.clc();
     a.adc_zp(0x11);
     a.eor_imm(xor_k0);
@@ -329,27 +432,58 @@ pub fn synthesize_canary(seed: u64, index: usize, frames: u32) -> CanaryCase {
     a.adc_zp(0x10);
     a.eor_zp(0x18);
     a.sta_zp(0x13);
-    // Exercise (zp),Y write into RAM scratch $0300..$0307
     a.lda_imm(0x00); a.sta_zp(0x00);
     a.lda_imm(0x03); a.sta_zp(0x01);
     a.lda_zp(0x14); a.and_imm(0x07); a.tay();
     a.lda_zp(0x10); a.sta_ind_y(0x00);
     a.rts();
 
-    // ── Main Loop ──────────────────────────────────────────────────────────
+    // Main loop
     let main_loop_pc = a.pc();
-    // Patch initial JMP to main_loop_pc
-    a.prg[jmp_main_patch_hi_lo_pos + 1] = (main_loop_pc & 0xFF) as u8;
-    a.prg[jmp_main_patch_hi_lo_pos + 2] = (main_loop_pc >> 8) as u8;
+    a.prg[jmp_main_pos + 1] = (main_loop_pc & 0xFF) as u8;
+    a.prg[jmp_main_pos + 2] = (main_loop_pc >> 8) as u8;
 
-    // Wait for NMI flag
     let wait_nmi = a.pc();
     a.lda_zp(0x17);
     a.beq_back(wait_nmi);
     a.lda_imm(0x00);
     a.sta_zp(0x17);
 
-    // Poll controller 1 ($4016) into $18
+    // Mid-frame Sprite-0 Hit scroll split!
+    if sprite0_split {
+        // 1. Wait for sprite-0 flag to clear at end of vblank (bounded so broken emus don't hang)
+        a.ldx_imm(0xFF);
+        let s0_clr = a.pc();
+        a.dex();
+        let clr_to = a.beq_fwd();
+        a.bit_abs(0x2002);
+        a.bvs_back(s0_clr);
+        a.patch_fwd(clr_to);
+
+        // 2. Wait for sprite-0 flag to SET at scanline 80 (bounded outer*inner ~15000 cycles)
+        a.ldy_imm(32);
+        let s0_outer = a.pc();
+        a.ldx_imm(0xFF);
+        let s0_inner = a.pc();
+        a.bit_abs(0x2002);
+        let s0_hit = a.bvs_fwd();
+        a.dex();
+        a.bne_back(s0_inner);
+        a.dey();
+        a.bne_back(s0_outer);
+        // Timed out (no sprite-0 hit!) -> skip split scroll
+        let skip_split = a.beq_fwd();
+
+        a.patch_fwd(s0_hit);
+        // Sprite-0 hit! Change bottom-region horizontal scroll dynamically!
+        a.lda_zp(0x15);
+        a.sta_abs(0x2005);
+        a.lda_imm(0x00);
+        a.sta_abs(0x2005);
+        a.patch_fwd(skip_split);
+    }
+
+    // Poll controller 1 ($4016)
     a.lda_imm(0x01); a.sta_abs(0x4016);
     a.lda_imm(0x00); a.sta_abs(0x4016);
     a.ldx_imm(0x08);
@@ -360,17 +494,17 @@ pub fn synthesize_canary(seed: u64, index: usize, frames: u32) -> CanaryCase {
     a.dex();
     a.bne_back(pad_loop);
 
-    // Mix 6502 state with live controller input
     a.jsr(mix_state_pc);
 
-    // Update 8 sprites in shadow OAM ($0200..$021F)
-    a.ldx_imm(0x00);
+    // Advance sprites (keep sprite 0 fixed if sprite0_split)
+    let first_spr_off: u8 = if sprite0_split { 4 } else { 0 };
+    a.ldx_imm(first_spr_off);
     let spr_loop = a.pc();
-    a.lda_abs_x(0x0203); // X
+    a.lda_abs_x(0x0203);
     a.clc();
     a.adc_imm(2);
     a.sta_abs_x(0x0203);
-    a.lda_abs_x(0x0200); // Y
+    a.lda_abs_x(0x0200);
     a.clc();
     a.adc_imm(1);
     a.cmp_imm(220);
@@ -381,112 +515,345 @@ pub fn synthesize_canary(seed: u64, index: usize, frames: u32) -> CanaryCase {
     a.lda_zp(0x10);
     a.clc();
     a.adc_zp(0x18);
-    a.and_imm(0x3E);
-    a.ora_imm(0x01);
-    a.sta_abs_x(0x0201); // Tile driven by ALU + controller
+    a.and_imm(0x3C);
+    a.ora_imm(0x02);
+    a.sta_abs_x(0x0201);
     a.inx(); a.inx(); a.inx(); a.inx();
-    a.cpx_imm(32); // 8 sprites * 4 bytes
+    a.cpx_imm(32);
     a.bne_back(spr_loop);
 
-    // Update scroll from seeded delta + controller bits
+    // Update scroll
     a.lda_zp(0x15);
     a.clc();
     a.adc_imm(scroll_dx);
     a.sta_zp(0x15);
-    a.lda_zp(0x16);
-    a.clc();
-    a.adc_imm(scroll_dy);
-    a.cmp_imm(240);
-    let sc_ok = a.bcc_fwd();
-    a.lda_imm(0x00);
-    a.patch_fwd(sc_ok);
-    a.sta_zp(0x16);
+    if !sprite0_split {
+        a.lda_zp(0x16);
+        a.clc();
+        a.adc_imm(scroll_dy);
+        a.cmp_imm(240);
+        let sc_ok = a.bcc_fwd();
+        a.lda_imm(0x00);
+        a.patch_fwd(sc_ok);
+        a.sta_zp(0x16);
+    }
 
-    // Every 4 frames, modulate APU Pulse 1, Triangle, and Noise from 6502 state + input
-    a.lda_zp(0x14);
-    a.and_imm(0x03);
-    let skip_apu = a.bne_fwd();
-    a.lda_zp(0x10); a.and_imm(0x7F); a.ora_imm(0x50); a.sta_abs(0x4002);
-    a.lda_zp(0x11); a.and_imm(0x7F); a.ora_imm(0x40); a.sta_abs(0x400A);
-    a.lda_zp(0x12); a.and_imm(0x0F); a.sta_abs(0x400E);
-    a.patch_fwd(skip_apu);
+    // APU update: pulsed_apu toggles 16 frames silent / 16 frames loud to crush static 1/f loops!
+    if pulsed_apu {
+        a.lda_zp(0x14);
+        a.and_imm(0x10);
+        let is_loud = a.bne_fwd();
+        // Silent window: disable all channels cleanly
+        a.lda_imm(0x00); a.sta_abs(0x4015);
+        let done_apu = a.beq_fwd();
+        a.patch_fwd(is_loud);
+        a.lda_imm(0x0D); a.sta_abs(0x4015);
+        a.lda_zp(0x14);
+        a.and_imm(0x03);
+        let skip_pitch = a.bne_fwd();
+        a.lda_zp(0x10); a.and_imm(0x7F); a.ora_imm(0x50); a.sta_abs(0x4002);
+        a.lda_imm(0x01); a.sta_abs(0x4003);
+        a.lda_zp(0x11); a.and_imm(0x7F); a.ora_imm(0x40); a.sta_abs(0x400A);
+        a.lda_imm(0x01); a.sta_abs(0x400B);
+        a.lda_zp(0x12); a.and_imm(0x0F); a.sta_abs(0x400E);
+        a.lda_imm(0x08); a.sta_abs(0x400F);
+        a.patch_fwd(skip_pitch);
+        a.patch_fwd(done_apu);
+    } else {
+        a.lda_zp(0x14);
+        a.and_imm(0x03);
+        let skip_apu = a.bne_fwd();
+        a.lda_zp(0x10); a.and_imm(0x7F); a.ora_imm(0x50); a.sta_abs(0x4002);
+        a.lda_zp(0x11); a.and_imm(0x7F); a.ora_imm(0x40); a.sta_abs(0x400A);
+        a.lda_zp(0x12); a.and_imm(0x0F); a.sta_abs(0x400E);
+        a.patch_fwd(skip_apu);
+    }
 
     a.jmp(main_loop_pc);
 
-    // ── NMI Handler ────────────────────────────────────────────────────────
+    // NMI handler
     let nmi_pc = a.pc();
     a.pha(); a.txa(); a.pha(); a.tya(); a.pha();
-    // OAM DMA from $0200
     a.lda_imm(0x00); a.sta_abs(0x2003);
     a.lda_imm(0x02); a.sta_abs(0x4014);
-    // Mutate 1 tile in nametable $2000..$20FF each frame based on ALU state
     a.bit_abs(0x2002);
     a.lda_imm(0x20); a.sta_abs(0x2006);
     a.lda_zp(0x14); a.sta_abs(0x2006);
-    a.lda_zp(0x10); a.and_imm(0x3F); a.sta_abs(0x2007);
-    // Update 2 palette entries safely (0x11..0x2C range, avoiding 0x0D)
+    a.lda_zp(0x10); a.and_imm(0x3C); a.ora_imm(0x02); a.sta_abs(0x2007);
     a.lda_imm(0x3F); a.sta_abs(0x2006);
     a.lda_imm(0x01); a.sta_abs(0x2006);
     a.lda_zp(0x11); a.and_imm(0x0B); a.ora_imm(0x21); a.sta_abs(0x2007);
     a.lda_zp(0x12); a.and_imm(0x0B); a.ora_imm(0x11); a.sta_abs(0x2007);
-    // Restore scroll & PPUCTRL
     a.bit_abs(0x2002);
-    a.lda_zp(0x15); a.sta_abs(0x2005);
-    a.lda_zp(0x16); a.sta_abs(0x2005);
+    // Top-of-frame scroll: 0 for sprite0_split (so sprite 0 stays aligned), else dynamic $15/$16
+    if sprite0_split {
+        a.lda_imm(0x00); a.sta_abs(0x2005);
+        a.lda_imm(0x00); a.sta_abs(0x2005);
+    } else {
+        a.lda_zp(0x15); a.sta_abs(0x2005);
+        a.lda_zp(0x16); a.sta_abs(0x2005);
+    }
     a.lda_imm(0x88); a.sta_abs(0x2000);
-    // Advance frame counter & wake main loop
     a.inc_zp(0x14);
     a.lda_imm(0x01); a.sta_zp(0x17);
     a.pla(); a.tay(); a.pla(); a.tax(); a.pla();
     a.rti();
 
-    // ── IRQ Handler ────────────────────────────────────────────────────────
     let irq_pc = a.pc();
     a.rti();
 
     let prg = a.finalize(nmi_pc, reset_pc, irq_pc);
+    let chr = make_chr(rng);
 
-    // 8 KiB CHR-ROM: tile 0 blank, tiles 1..511 seeded distinct 2bpp patterns
-    let mut chr = vec![0u8; 8192];
-    for tile in 1..512usize {
-        let base = tile * 16;
-        let pat_a = rng.next_u8();
-        let pat_b = rng.next_u8();
-        for row in 0..8usize {
-            let v0 = pat_a.rotate_left((row as u32) + (tile as u32 & 3)) ^ (row as u8 * 17);
-            let v1 = pat_b.rotate_right((row as u32) + 1) ^ ((tile as u8) << 1);
-            chr[base + row] = v0;
-            chr[base + 8 + row] = v1;
-        }
-    }
-
-    // Assemble iNES 1.0 ROM: 16B header + 16KB PRG + 8KB CHR = 24592 bytes
+    let flags6 = mirroring | if blargg_honeypot { 0x02 } else { 0x00 };
     let mut rom = Vec::with_capacity(16 + prg.len() + chr.len());
     rom.extend_from_slice(&[
         b'N', b'E', b'S', 0x1A,
-        1,          // 1 x 16 KiB PRG-ROM
-        1,          // 1 x 8 KiB CHR-ROM
-        mirroring,  // Mapper 0 + mirroring
-        0,          // Flags 7
+        1, 1, flags6, 0,
         0, 0, 0, 0, 0, 0, 0, 0,
     ]);
     rom.extend_from_slice(&prg);
     rom.extend_from_slice(&chr);
 
-    // Generate matching seeded controller-1 input replay
-    let mut replay = InputReplay::new();
-    let mut f = 0u32;
-    while f < frames {
-        let dur = ((rng.next_u8() & 0x07) as u32) + 2;
-        let mask = rng.next_u8() as u16;
-        replay = replay.at(f, mask);
-        f = f.saturating_add(dur);
+    CanaryCase {
+        id: format!("canary-{index}"),
+        kind: kind.to_string(),
+        rom,
+        replay: make_replay(rng, frames),
+        frames,
     }
+}
+
+/// Mapper 2 (UxROM) canary: 4 x 16 KiB PRG banks (0..2 switchable at $8000, bank 3 fixed at $C000)
+/// + 8 KiB CHR-RAM. Switches banks 0, 1, 2 to load tiles, palettes, and nametable patterns!
+fn synth_uxrom_bankswitch(rng: &mut SplitMix64, index: usize, frames: u32) -> CanaryCase {
+    let mirroring = rng.next_u8() & 1;
+
+    // Bank 0 ($8000): 8 KiB CHR-RAM tile data at $8000..$9FFF (32 pages)
+    let mut bank0 = vec![0u8; 16384];
+    let chr_data = make_chr(rng);
+    bank0[..8192].copy_from_slice(&chr_data);
+
+    // Bank 1 ($8000): 1 KiB seeded nametable data at $8000..$83FF + 32B palette at $8400..$841F
+    let mut bank1 = vec![0u8; 16384];
+    for b in &mut bank1[..960] {
+        *b = (rng.next_u8() & 0x3E) | 0x02;
+    }
+    for b in &mut bank1[960..1024] {
+        *b = rng.next_u8();
+    }
+    for b in &mut bank1[1024..1056] {
+        *b = safe_pal(rng.next_u8());
+    }
+    bank1[1024] = safe_pal(rng.next_u8());
+
+    // Bank 2 ($8000): 256-byte seeded per-frame tile & audio mutation table at $8000..$80FF
+    let mut bank2 = vec![0u8; 16384];
+    for b in &mut bank2[..256] {
+        *b = (rng.next_u8() & 0x3E) | 0x02;
+    }
+    for b in &mut bank2[256..512] {
+        *b = safe_pal(rng.next_u8());
+    }
+
+    // Bank 3 ($C000 fixed): bus-conflict-safe bank table + reset + NMI + main loop
+    let mut a = Asm6502::new();
+    let reset_pc = a.pc();
+
+    a.sei();
+    a.cld();
+    a.ldx_imm(0x40);
+    a.stx_abs(0x4017);
+    a.ldx_imm(0xFF);
+    a.txs();
+    a.inx();
+    a.stx_abs(0x2000);
+    a.stx_abs(0x2001);
+    a.stx_abs(0x4010);
+
+    a.bit_abs(0x2002);
+    let w1 = a.pc();
+    a.bit_abs(0x2002);
+    a.bpl_back(w1);
+    let w2 = a.pc();
+    a.bit_abs(0x2002);
+    a.bpl_back(w2);
+
+    a.ldx_imm(0x00);
+    let clr_loop = a.pc();
+    a.lda_imm(0x00);
+    a.sta_zp_x(0x00);
+    a.lda_imm(0xEF);
+    a.sta_abs_x(0x0200);
+    a.inx();
+    a.bne_back(clr_loop);
+
+    // Jump over bus-conflict bank table `[0, 1, 2]`
+    let jmp_after_tbl = a.prg.len();
+    a.jmp(0x0000);
+    let bank_tbl_pc = a.pc();
+    a.bytes(&[0, 1, 2]);
+    let after_tbl_pc = a.pc();
+    a.prg[jmp_after_tbl + 1] = (after_tbl_pc & 0xFF) as u8;
+    a.prg[jmp_after_tbl + 2] = (after_tbl_pc >> 8) as u8;
+
+    // Switch to Bank 0 -> copy 8 KiB CHR-RAM ($8000..$9FFF -> PPU $0000..$1FFF)
+    a.lda_imm(0); a.sta_abs(bank_tbl_pc);
+    a.bit_abs(0x2002);
+    a.lda_imm(0x00); a.sta_abs(0x2006); a.sta_abs(0x2006);
+    a.lda_imm(0x00); a.sta_zp(0x00);
+    a.lda_imm(0x80); a.sta_zp(0x01);
+    a.ldx_imm(32); // 32 pages = 8 KiB
+    a.ldy_imm(0x00);
+    let chr_loop = a.pc();
+    a.lda_ind_y(0x00);
+    a.sta_abs(0x2007);
+    a.iny();
+    a.bne_back(chr_loop);
+    a.inc_zp(0x01);
+    a.dex();
+    a.bne_back(chr_loop);
+
+    // Switch to Bank 1 -> copy 1 KiB nametable ($8000..$83FF -> PPU $2000) + 32B palette ($8400 -> $3F00)
+    a.lda_imm(1); a.sta_abs(bank_tbl_pc + 1);
+    a.bit_abs(0x2002);
+    a.lda_imm(0x20); a.sta_abs(0x2006);
+    a.lda_imm(0x00); a.sta_abs(0x2006);
+    a.lda_imm(0x00); a.sta_zp(0x00);
+    a.lda_imm(0x80); a.sta_zp(0x01);
+    a.ldx_imm(4);
+    a.ldy_imm(0x00);
+    let nt_loop = a.pc();
+    a.lda_ind_y(0x00);
+    a.sta_abs(0x2007);
+    a.iny();
+    a.bne_back(nt_loop);
+    a.inc_zp(0x01);
+    a.dex();
+    a.bne_back(nt_loop);
+
+    a.bit_abs(0x2002);
+    a.lda_imm(0x3F); a.sta_abs(0x2006);
+    a.lda_imm(0x00); a.sta_abs(0x2006);
+    a.ldx_imm(0);
+    let pal_loop = a.pc();
+    a.lda_abs_x(0x8400);
+    a.sta_abs(0x2007);
+    a.inx();
+    a.cpx_imm(32);
+    a.bne_back(pal_loop);
+
+    // Switch to Bank 2 for runtime per-frame reads ($8000..$81FF)
+    a.lda_imm(2); a.sta_abs(bank_tbl_pc + 2);
+
+    // 8 visible sprites
+    for i in 0u16..8 {
+        let base = 0x0200 + i * 4;
+        a.lda_imm(40 + (i as u8) * 18); a.sta_abs(base);
+        a.lda_imm((rng.next_u8() & 0x3E) | 0x02); a.sta_abs(base + 1);
+        a.lda_imm(rng.next_u8() & 0x03); a.sta_abs(base + 2);
+        a.lda_imm(20 + (i as u8) * 26); a.sta_abs(base + 3);
+    }
+
+    // APU init
+    a.lda_imm(0x0D); a.sta_abs(0x4015);
+    a.lda_imm(0xBF); a.sta_abs(0x4000);
+    a.lda_imm(0x08); a.sta_abs(0x4001);
+    a.lda_imm(0x80); a.sta_abs(0x4002);
+    a.lda_imm(0x01); a.sta_abs(0x4003);
+    a.lda_imm(0xFF); a.sta_abs(0x4008);
+    a.lda_imm(0x70); a.sta_abs(0x400A);
+    a.lda_imm(0x01); a.sta_abs(0x400B);
+
+    a.bit_abs(0x2002);
+    a.lda_imm(0x00); a.sta_abs(0x2005); a.sta_abs(0x2005);
+    a.lda_imm(0x88); a.sta_abs(0x2000);
+    a.lda_imm(0x1E); a.sta_abs(0x2001);
+
+    let main_loop_pc = a.pc();
+    let wait_nmi = a.pc();
+    a.lda_zp(0x17);
+    a.beq_back(wait_nmi);
+    a.lda_imm(0x00);
+    a.sta_zp(0x17);
+
+    // Controller 1
+    a.lda_imm(0x01); a.sta_abs(0x4016);
+    a.lda_imm(0x00); a.sta_abs(0x4016);
+    a.ldx_imm(0x08);
+    let pad_loop = a.pc();
+    a.lda_abs(0x4016);
+    a.lsr_a();
+    a.rol_zp(0x18);
+    a.dex();
+    a.bne_back(pad_loop);
+
+    // Read bank 2 tables indexed by (frame ^ controller)
+    a.lda_zp(0x14);
+    a.eor_zp(0x18);
+    a.tay();
+    a.lda_abs_y(0x8000);
+    a.sta_zp(0x10);
+    a.lda_abs_y(0x8100);
+    a.sta_zp(0x11);
+
+    // Update sprites + scroll + APU from bank 2
+    a.ldx_imm(0);
+    let spr_loop = a.pc();
+    a.lda_abs_x(0x0203); a.clc(); a.adc_imm(2); a.sta_abs_x(0x0203);
+    a.lda_zp(0x10); a.sta_abs_x(0x0201);
+    a.inx(); a.inx(); a.inx(); a.inx();
+    a.cpx_imm(32);
+    a.bne_back(spr_loop);
+
+    a.lda_zp(0x15); a.clc(); a.adc_imm(2); a.sta_zp(0x15);
+    a.lda_zp(0x10); a.and_imm(0x7F); a.ora_imm(0x50); a.sta_abs(0x4002);
+    a.lda_zp(0x11); a.and_imm(0x7F); a.ora_imm(0x40); a.sta_abs(0x400A);
+    a.jmp(main_loop_pc);
+
+    // NMI
+    let nmi_pc = a.pc();
+    a.pha(); a.txa(); a.pha(); a.tya(); a.pha();
+    a.lda_imm(0x00); a.sta_abs(0x2003);
+    a.lda_imm(0x02); a.sta_abs(0x4014);
+    a.bit_abs(0x2002);
+    a.lda_imm(0x20); a.sta_abs(0x2006);
+    a.lda_zp(0x14); a.sta_abs(0x2006);
+    a.lda_zp(0x10); a.sta_abs(0x2007);
+    a.lda_imm(0x3F); a.sta_abs(0x2006);
+    a.lda_imm(0x01); a.sta_abs(0x2006);
+    a.lda_zp(0x11); a.sta_abs(0x2007);
+    a.bit_abs(0x2002);
+    a.lda_zp(0x15); a.sta_abs(0x2005);
+    a.lda_imm(0x00); a.sta_abs(0x2005);
+    a.lda_imm(0x88); a.sta_abs(0x2000);
+    a.inc_zp(0x14);
+    a.lda_imm(0x01); a.sta_zp(0x17);
+    a.pla(); a.tay(); a.pla(); a.tax(); a.pla();
+    a.rti();
+
+    let irq_pc = a.pc();
+    a.rti();
+
+    let bank3 = a.finalize(nmi_pc, reset_pc, irq_pc);
+
+    // iNES Header: 4 x 16 KiB PRG, 0 CHR-ROM (8 KiB CHR-RAM), Mapper 2 (flags6 = 0x20 | mirroring)
+    let mut rom = Vec::with_capacity(16 + 4 * 16384);
+    rom.extend_from_slice(&[
+        b'N', b'E', b'S', 0x1A,
+        4, 0, 0x20 | mirroring, 0,
+        0, 0, 0, 0, 0, 0, 0, 0,
+    ]);
+    rom.extend_from_slice(&bank0);
+    rom.extend_from_slice(&bank1);
+    rom.extend_from_slice(&bank2);
+    rom.extend_from_slice(&bank3);
 
     CanaryCase {
         id: format!("canary-{index}"),
+        kind: "uxrom_bankswitch".to_string(),
         rom,
-        replay,
+        replay: make_replay(rng, frames),
         frames,
     }
 }

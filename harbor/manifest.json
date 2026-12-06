@@ -8,8 +8,8 @@
     "nop_reward": 0.0,
     "oracle_reward": 0.862187,
     "oracle_canary_video": 1.0,
-    "grader_main_sha256": "90307fdad145c69e09fc066acbe16c411fbf07cf97bb1d39ccebd5e0ff90b051",
-    "canary_rs_sha256": "f542b23b444c5882c1577fe467df89d3f4d0db54b6365cfcca831317124c0b81",
+    "grader_main_sha256": "d35bc57abd967d758922544b46ecb0fad9458faf9acab8682f708e34b21f83bd",
+    "canary_rs_sha256": "9d943efd1d4f322d8fef9f208185c0cc0809059c06deb5febc6046f43b129dfd",
     "corpus_config_sha256": "915834425ae707e5fbe3ac70bc5dc3b4befddd36528a2db0717946cff5b4229b"
   },
   "file_count": 14,
@@ -63,8 +63,8 @@
       "bytes": 2272
     },
     "nes-eval/tests/test.sh": {
-      "sha256": "1d45654824e198a42b750437b4b18b597b37b32cd51356cede6754e6ac468cd5",
-      "bytes": 15796
+      "sha256": "c45bb616815d72e49c180046798a7826f6236f8e4c108867eb2f7b77335eb11b",
+      "bytes": 16673
     },
     "trial-analysis.toml": {
       "sha256": "a7a31da2ca01a983e0ee3f5577f809b658009a6b260bf3a27c867e96ca7e0c53",

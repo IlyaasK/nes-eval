@@ -204,6 +204,7 @@ pub struct Summary {
 #[derive(Debug, Clone, Serialize)]
 pub struct CanaryRomResult {
     pub id: String,
+    pub kind: String,
     pub rom_sha256: String,
     pub frames: u32,
     pub video_score: f64,

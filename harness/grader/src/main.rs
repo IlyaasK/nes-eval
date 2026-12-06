@@ -180,7 +180,7 @@ fn main() -> Result<()> {
     let mut commercial_only = false;
     let mut strict_unseen = false;
     let mut canary_seed: Option<u64> = None;
-    let mut canary_count: usize = 3;
+    let mut canary_count: usize = 4;
     let mut canary_frames: u32 = 120;
     while let Some(a) = args.next() {
         if a == "--config" {
@@ -664,6 +664,7 @@ fn main() -> Result<()> {
                     Err(e) => {
                         return CanaryRomResult {
                             id: c.id,
+                            kind: c.kind,
                             rom_sha256,
                             frames: c.frames,
                             video_score: 0.0,
@@ -675,6 +676,7 @@ fn main() -> Result<()> {
                 if let Err(e) = ref_emu.load_rom(&c.rom) {
                     return CanaryRomResult {
                         id: c.id,
+                        kind: c.kind,
                         rom_sha256,
                         frames: c.frames,
                         video_score: 0.0,
@@ -692,6 +694,7 @@ fn main() -> Result<()> {
                     Err(e) => {
                         return CanaryRomResult {
                             id: c.id,
+                            kind: c.kind,
                             rom_sha256,
                             frames: c.frames,
                             video_score: 0.0,
@@ -703,6 +706,7 @@ fn main() -> Result<()> {
                 if let Err(e) = cand_emu.load_rom(&c.rom) {
                     return CanaryRomResult {
                         id: c.id,
+                        kind: c.kind,
                         rom_sha256,
                         frames: c.frames,
                         video_score: 0.0,
@@ -727,6 +731,7 @@ fn main() -> Result<()> {
                 let a = out.result.audio_score.unwrap_or(0.0);
                 CanaryRomResult {
                     id: c.id,
+                    kind: c.kind,
                     rom_sha256,
                     frames: c.frames,
                     video_score: v,
