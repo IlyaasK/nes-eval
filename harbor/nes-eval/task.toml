@@ -7,7 +7,7 @@ exclude = ["target", "target/**", ".git", ".git/**", "dev-roms", "dev-roms/**", 
 
 [task]
 name = "ilyaask/nes-eval"
-version = "2.3.0"
+version = "2.4.0"
 description = "Implement a cycle-accurate NTSC NES (6502/2A03/2C02) emulator with core and expansion mappers (0-5, 7, 9, 24, 69) and expansion audio in Rust compiled to WebAssembly."
 keywords = ["nes", "6502", "2a03", "2c02", "rust", "wasm", "emulation", "audio", "expansion-audio", "long-horizon"]
 

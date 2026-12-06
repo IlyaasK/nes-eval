@@ -1048,6 +1048,83 @@
       "frames": 120,
       "description": "Clean-room MIT Sunsoft FME-7 / 5B (Mapper 69) test: $8000/$A000 command PRG/CHR banking, CPU-cycle IRQ counter split, and AY-3-8910 3-channel expansion audio (2A03 silent).",
       "scoring_mode": "frame_mean"
+    },
+    {
+      "id": "cyc-bg-pipe-8px",
+      "section": "heldout",
+      "subsystem": "ppu",
+      "rom_sha256": "36df7978612dd84e3d289f4cf86544db9cc49e543c098fbd2eb9c9404b046c4a",
+      "rom_name": "test/cycle-accuracy/cyc-bg-pipe-8px.nes",
+      "replay": "",
+      "frames": 30,
+      "description": "Clean-room MIT 2C02 BG shift-register pipeline test: rapid mid-scanline $2000 bit 4 BG pattern-table switches exposing 16-pixel buffered shift-register latency vs scanline/span renderers.",
+      "scoring_mode": "frame_mean"
+    },
+    {
+      "id": "cyc-midline-mask-toggle",
+      "section": "heldout",
+      "subsystem": "ppu",
+      "rom_sha256": "bd1a43892a519bec43fc3a118f97788158b0c1f5db178d769bbb094eb2dc96ff",
+      "rom_name": "test/cycle-accuracy/cyc-midline-mask-toggle.nes",
+      "replay": "",
+      "frames": 30,
+      "description": "Clean-room MIT 2C02 mid-scanline $2001 mask/rendering-halt test: toggles rendering off ($00) across active dots and HBlank dot 256/257 plus left-8px clip, grayscale, and RGB emphasis over BG and 24 sprites.",
+      "scoring_mode": "frame_mean"
+    },
+    {
+      "id": "cyc-midline-2004-oam",
+      "section": "heldout",
+      "subsystem": "ppu",
+      "rom_sha256": "070eceae2f5706b91789263480fde87206b9e23d0919fd9516a7477ee34157c0",
+      "rom_name": "test/cycle-accuracy/cyc-midline-2004-oam.nes",
+      "replay": "",
+      "frames": 30,
+      "description": "Clean-room MIT 2C02 mid-scanline $2004 OAM evaluation phase test: samples $2004 across dots 1..64 (secondary OAM clear), 65..256 (sprite evaluation), and 257..320 (sprite fetches) and renders all 128 captured bytes.",
+      "scoring_mode": "endstate"
+    },
+    {
+      "id": "cyc-mmc3-8x16-multi-a12",
+      "section": "heldout",
+      "subsystem": "mapper",
+      "rom_sha256": "3d84ab65e3e3c2a72e2e930a041b0d2c5818486fb8a8acd0c03a85320b05db4f",
+      "rom_name": "test/cycle-accuracy/cyc-mmc3-8x16-multi-a12.nes",
+      "replay": "",
+      "frames": 30,
+      "description": "Clean-room MIT MMC3 (Mapper 4) 8x16 sprite multi-A12 clocking test: alternates sprite fetches across $0000/$1000 on active bands to clock the IRQ counter multiple times per scanline.",
+      "scoring_mode": "frame_mean"
+    },
+    {
+      "id": "cyc-dmc-2007-double-read",
+      "section": "heldout",
+      "subsystem": "cpu",
+      "rom_sha256": "e3f9d2cf441ac2611865c1c5e48c98096f9496ae805be7c8a24d89a19ac0c044",
+      "rom_name": "test/cycle-accuracy/cyc-dmc-2007-double-read.nes",
+      "replay": "",
+      "frames": 60,
+      "description": "Clean-room MIT 2A03 DMC DMA $2007 phantom double-read test: reads a 256-byte VRAM ramp during active rate-15 DMC DMA to detect bus-conflict extra $2007 reads.",
+      "scoring_mode": "endstate"
+    },
+    {
+      "id": "cyc-dmc-4016-joy-glitch",
+      "section": "heldout",
+      "subsystem": "cpu",
+      "rom_sha256": "8c6240bb4a96d07dfd479259eff642740291db853363db6a60b9aa185b64bad0",
+      "rom_name": "test/cycle-accuracy/cyc-dmc-4016-joy-glitch.nes",
+      "replay": "",
+      "frames": 60,
+      "description": "Clean-room MIT 2A03 DMC DMA $4016 joypad phantom clock test: polls $4016 256 times during active rate-15 DMC DMA to detect extra controller shift-register clocks shifting bit 8 (1) into the byte.",
+      "scoring_mode": "endstate"
+    },
+    {
+      "id": "cyc-oam-dmc-dma-overlap",
+      "section": "heldout",
+      "subsystem": "cpu",
+      "rom_sha256": "3c6f74f11dc4b904407ad81149b3af7fbea72de4e231d818aa1a8224be724339",
+      "rom_name": "test/cycle-accuracy/cyc-oam-dmc-dma-overlap.nes",
+      "replay": "",
+      "frames": 90,
+      "description": "Clean-room MIT 2A03 OAM ($4014) + DMC DMA overlap test: runs 30 staggered-phase trials overlapping 6 consecutive OAM DMAs with rate-15 DMC fetches and measures exact remaining cycles to VBlank.",
+      "scoring_mode": "endstate"
     }
   ]
 }

@@ -67,7 +67,7 @@ def main():
         for e in errs:
             print(f"FAIL: {e}", file=sys.stderr)
         sys.exit(1)
-    print("OK: NES Eval v2.3 spec/doc/code parity & METR 43x opacity verified.")
+    print("OK: NES Eval v2.4 spec/doc/code parity & METR 43x opacity verified.")
 
 
 if __name__ == "__main__":
