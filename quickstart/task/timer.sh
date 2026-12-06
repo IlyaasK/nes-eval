@@ -5,8 +5,39 @@ set -euo pipefail
 
 NOW="$(date +%s)"
 STAMP_FILE="${EVAL_START_FILE:-/tmp/.eval_start_epoch}"
-BUDGET_SEC="${EVAL_BUDGET_SEC:-${HARBOR_AGENT_TIMEOUT_SEC:-86400}}"
-BUDGET_SEC="${BUDGET_SEC%.*}"
+
+parse_dur_sec() {
+  local raw="${1:-}"
+  if [[ "$raw" =~ ^[0-9]+(\.[0-9]+)?$ ]]; then
+    echo "${raw%.*}"
+    return
+  fi
+  local total=0 num="" ch
+  while IFS= read -r -n1 ch; do
+    if [[ "$ch" =~ [0-9] ]]; then
+      num="${num}${ch}"
+    elif [ -n "$num" ]; then
+      case "$ch" in
+        h|H) total=$(( total + 10#$num * 3600 )) ;;
+        m|M) total=$(( total + 10#$num * 60 )) ;;
+        s|S) total=$(( total + 10#$num )) ;;
+      esac
+      num=""
+    fi
+  done <<< "$raw"
+  echo "$total"
+}
+
+if [ -n "${EVAL_BUDGET_SEC:-}" ]; then
+  BUDGET_SEC="${EVAL_BUDGET_SEC%.*}"
+elif [ -n "${HARBOR_AGENT_TIMEOUT_SEC:-}" ]; then
+  BUDGET_SEC="${HARBOR_AGENT_TIMEOUT_SEC%.*}"
+elif [ -n "${AGY_PRINT_TIMEOUT:-}" ]; then
+  BUDGET_SEC="$(parse_dur_sec "$AGY_PRINT_TIMEOUT")"
+  [ "${BUDGET_SEC:-0}" -le 0 ] && BUDGET_SEC=86400
+else
+  BUDGET_SEC=86400
+fi
 
 if [ -n "${EVAL_DEADLINE_EPOCH:-}" ]; then
   DEADLINE="${EVAL_DEADLINE_EPOCH%.*}"

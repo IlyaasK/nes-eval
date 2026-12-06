@@ -97,7 +97,7 @@ impl Default for GraderConfig {
             subsystem_weights: BTreeMap::new(),
             efficiency_section: "replay".into(),
             cpu_target_fuel_per_frame: Some(300_000.0),
-            ram_target_bytes: Some(8_912_896),
+            ram_target_bytes: Some(9_961_472),
         }
     }
 }
@@ -182,7 +182,7 @@ fn main() -> Result<()> {
     let mut commercial_only = false;
     let mut strict_unseen = false;
     let mut canary_seed: Option<u64> = None;
-    let mut canary_count: usize = 4;
+    let mut canary_count: usize = 5;
     let mut canary_frames: u32 = 120;
     while let Some(a) = args.next() {
         if a == "--config" {

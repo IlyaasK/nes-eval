@@ -392,6 +392,7 @@ impl CachedRefMeta {
             ref_audio_rms: &self.ref_audio_rms,
             ref_logmel: &self.ref_logmel,
             ref_audio_flags: &self.ref_audio_flags,
+            ref_audio_le_bytes: &self.audio_le_bytes,
         }
     }
 }
@@ -561,6 +562,7 @@ impl CachedReference {
             ref_audio_rms: &self.header.ref_audio_rms,
             ref_logmel: &self.ref_logmel,
             ref_audio_flags: &self.ref_audio_flags,
+            ref_audio_le_bytes: &self.header.audio_le_bytes,
         }
     }
 

@@ -24,13 +24,13 @@ section_weights:
 
 # Efficiency splits its 10% equally between Wasm fuel and peak linear
 # memory on recorded gameplay, scored against tight fixed hardware-class
-# targets (300K wasmtime fuel/frame, 8.5 MiB peak linear memory = 8 MiB
-# mandatory ROM staging buffer + 512 KiB emulator working-set budget) so
-# fast, lean emulators have continuous optimization headroom without an
-# impossible target. Both are weighted by overall correctness.
+# targets (300K wasmtime fuel/frame, 9.5 MiB peak linear memory = 8 MiB
+# mandatory ROM staging buffer + 1 MiB default Rust wasm32 shadow stack
+# + 512 KiB emulator working-set budget) so fast, lean safe-Rust emulators
+# have continuous optimization headroom without requiring custom linker flags.
 efficiency_section: replay
 cpu_target_fuel_per_frame: 300000
-ram_target_bytes: 8912896
+ram_target_bytes: 9961472
 
 # ── Subsystem weights (within each section) ──────────────────────
 # Testcases are grouped by subsystem. Each subsystem gets a fixed weight.

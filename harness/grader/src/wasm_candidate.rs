@@ -459,6 +459,15 @@ impl WasmCandidate {
                  (framebuffer would end at {fb_end:#x})"
             );
         }
+        // v2.3 disjointness guard: framebuffer must not overlap the 8 MiB ROM staging buffer.
+        let rom_lo = self.rom_buf_ptr as usize;
+        let rom_hi = rom_lo.saturating_add(rom.len());
+        let fb_lo = new_fb as usize;
+        if fb_lo < rom_hi && rom_lo < fb_end {
+            bail!(
+                "emu_framebuffer() [{fb_lo:#x}..{fb_end:#x}) overlaps loaded ROM buffer [{rom_lo:#x}..{rom_hi:#x})"
+            );
+        }
         self.fb_ptr = new_fb;
         self.run_frame_fuel = 0;
         self.run_frame_calls = 0;

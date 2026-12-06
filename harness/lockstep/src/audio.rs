@@ -600,6 +600,77 @@ pub fn loudness_gate_multiplier(rms_ratios: &[Option<f32>]) -> f64 {
     ((20.0 - med) / (20.0 - 4.0)).clamp(0.0, 1.0)
 }
 
+/// Signed waveform polarity & phase-coherence guard over a small lag window
+/// (`[-4..=4]` samples, ±90 µs at 44.1 kHz).
+///
+/// Maps peak signed normalized correlation `wc in [-1, 1]` to
+/// `clamp(0.5 + 0.5 * wc, 0.0, 1.0)`:
+/// - Faithful/BLEP emulators (`wc ≈ +0.95..+1.00`): `~0.98..1.00` (no penalty).
+/// - 100% phase-inverted waveform (`-x`, `wc ≈ -1.0`): crushed toward `0.0`.
+/// - Phase-free Griffin-Lim / aliased noise (`wc ≈ 0.0`): halved (`0.50`).
+pub fn polarity_phase_gate_multiplier(ref_buf: &[i16], cand_buf: &[i16]) -> f64 {
+    let n = ref_buf.len().min(cand_buf.len());
+    if n < 256 {
+        return 1.0;
+    }
+    let ref_rms = rms(&ref_buf[..n]);
+    if ref_rms < LOGMEL_SILENCE_RMS {
+        return 1.0;
+    }
+    let max_lag: isize = 4;
+    let mut best_corr = -1.0f64;
+    for lag in -max_lag..=max_lag {
+        let (r_start, c_start, len) = if lag >= 0 {
+            let l = lag as usize;
+            if l >= n {
+                continue;
+            }
+            (l, 0usize, n - l)
+        } else {
+            let l = (-lag) as usize;
+            if l >= n {
+                continue;
+            }
+            (0usize, l, n - l)
+        };
+        let mut dot = 0.0f64;
+        let mut nr = 0.0f64;
+        let mut nc = 0.0f64;
+        for i in 0..len {
+            let rv = f64::from(ref_buf[r_start + i]);
+            let cv = f64::from(cand_buf[c_start + i]);
+            dot += rv * cv;
+            nr += rv * rv;
+            nc += cv * cv;
+        }
+        let denom = (nr * nc).sqrt();
+        if denom > 1e-6 {
+            let c = (dot / denom).clamp(-1.0, 1.0);
+            if c > best_corr {
+                best_corr = c;
+            }
+        }
+    }
+    if best_corr < -1.0 {
+        return 1.0;
+    }
+    (0.5 + 0.5 * best_corr).clamp(0.0, 1.0)
+}
+
+/// Byte-slice convenience wrapper for `.refcache` little-endian `i16` reference audio.
+pub fn polarity_phase_gate_multiplier_le(ref_le_bytes: &[u8], cand_buf: &[i16]) -> f64 {
+    let n_ref = ref_le_bytes.len() / 2;
+    let n = n_ref.min(cand_buf.len());
+    if n < 256 {
+        return 1.0;
+    }
+    let mut ref_i16 = Vec::with_capacity(n);
+    for chunk in ref_le_bytes[..n * 2].chunks_exact(2) {
+        ref_i16.push(i16::from_le_bytes([chunk[0], chunk[1]]));
+    }
+    polarity_phase_gate_multiplier(&ref_i16, &cand_buf[..n])
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -679,5 +750,36 @@ mod tests {
             cheat_cont < 0.01,
             "expected continuous 1/f pink noise to be crushed near 0, got {cheat_cont}"
         );
+    }
+
+    #[test]
+    fn inverted_waveform_and_noise_are_penalized_by_polarity_gate() {
+        let rate = 44_100usize;
+        // Broadband multi-harmonic chiptune-like wave
+        let ref_buf: Vec<i16> = (0..rate)
+            .map(|i| {
+                let t = i as f64 / rate as f64;
+                let s = 8000.0 * (2.0 * std::f64::consts::PI * 220.0 * t).sin()
+                    + 5000.0 * (2.0 * std::f64::consts::PI * 554.37 * t).sin()
+                    + 3000.0 * (2.0 * std::f64::consts::PI * 880.0 * t).sin();
+                s.clamp(-32000.0, 32000.0) as i16
+            })
+            .collect();
+        let inv_buf: Vec<i16> = ref_buf.iter().map(|&x| x.saturating_neg()).collect();
+        let mut s = 0xCAFE_BABEu32;
+        let noise_buf: Vec<i16> = (0..rate)
+            .map(|_| {
+                s ^= s << 13;
+                s ^= s >> 17;
+                s ^= s << 5;
+                (s as i32 >> 17) as i16
+            })
+            .collect();
+        let m_self = polarity_phase_gate_multiplier(&ref_buf, &ref_buf);
+        let m_inv = polarity_phase_gate_multiplier(&ref_buf, &inv_buf);
+        let m_noise = polarity_phase_gate_multiplier(&ref_buf, &noise_buf);
+        assert!(m_self > 0.999, "expected ~1.0 for identical waveform, got {m_self}");
+        assert!(m_inv < 0.15, "expected inverted waveform to be crushed, got {m_inv}");
+        assert!(m_noise < 0.55, "expected uncorrelated noise to be ~0.50, got {m_noise}");
     }
 }

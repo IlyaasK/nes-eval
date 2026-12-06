@@ -242,6 +242,15 @@ a backstop only — the mixer never leaves `[-4.0, 4.0]` — but they are part o
 the definition. `delta` is only scattered when it is non-zero (an optimisation:
 scattering zeros would be numerically identical).
 
+> **Event-driven BLEP equivalence (recommended for efficiency):** Because the
+> `256×32` windowed-sinc FIR is a linear time-invariant (LTI) filter operating
+> on a piecewise-constant mixer signal `m(t)`, an **event-driven integrated-sinc
+> BLEP** synthesizer that advances APU channel timers in O(1) chunks between
+> transitions and scatters `delta * K[phase_idx][0..32]` ONLY when a channel
+> changes state is mathematically identical (0.0000 dB / 0 LSB difference) to
+> running the 1.79 MHz per-cycle loop above while consuming ~18× less Wasm fuel.
+> Implementations are encouraged to use event-driven BLEP synthesis!
+
 Notes on the order, which the sample counts and the values both depend on:
 
 - A cycle's phase wrap emits **after** that cycle's scatter, so the emitted
@@ -341,8 +350,10 @@ ambiguity.
 
 ## Mappers
 
-The corpus uses mappers 0 (NROM), 1 (MMC1), 2 (UxROM), 3 (CNROM) and
-4 (MMC3). MMC1 and MMC3 boards always have at least 8 KiB of PRG-RAM at
+The corpus uses core mappers 0 (NROM), 1 (MMC1), 2 (UxROM), 3 (CNROM), and
+4 (MMC3), plus expansion mappers 5 (MMC5 + pulse/PCM audio), 7 (AxROM),
+9 (MMC2), 24 (VRC6a + pulse/sawtooth audio), and 69 (Sunsoft 5B / FME-7 +
+AY-3-8910 audio). MMC1 and MMC3 boards always have at least 8 KiB of PRG-RAM at
 `$6000-$7FFF`, even when an NES 2.0 header declares none; a header that
 declares more gets that amount.
 

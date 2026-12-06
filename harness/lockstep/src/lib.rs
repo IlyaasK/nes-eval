@@ -256,6 +256,9 @@ pub struct PrecomputedRefMeta<'a> {
     /// Precomputed reference log-mel spectrogram and frame flags.
     pub ref_logmel: &'a [audio::LogMelFrame],
     pub ref_audio_flags: &'a [audio::FrameFlags],
+    /// Raw little-endian `i16` reference audio stream (from `.refcache` v2) for
+    /// signed waveform polarity/phase verification.
+    pub ref_audio_le_bytes: &'a [u8],
 }
 
 impl PrecomputedRefMeta<'_> {
@@ -505,9 +508,11 @@ pub fn lockstep_with_options(
                 m.audio_diff_threshold as f64,
             ) {
                 let gain = audio::loudness_gate_multiplier(&r.audio_rms_ratio);
-                r.audio_score = Some(s.mean * gain);
+                let pol = audio::polarity_phase_gate_multiplier_le(m.ref_audio_le_bytes, &cand_audio);
+                let mult = gain * pol;
+                r.audio_score = Some(s.mean * mult);
                 r.audio_frame_scores = s.per_frame.into_iter()
-                    .map(|opt| opt.map(|v| (v * gain) as f32))
+                    .map(|opt| opt.map(|v| (v * mult) as f32))
                     .collect();
             }
         }
@@ -522,9 +527,11 @@ pub fn lockstep_with_options(
                 r.audio_diff_threshold as f64,
             ) {
                 let gain = audio::loudness_gate_multiplier(&r.audio_rms_ratio);
-                r.audio_score = Some(s.mean * gain);
+                let pol = audio::polarity_phase_gate_multiplier(&ref_audio, &cand_audio);
+                let mult = gain * pol;
+                r.audio_score = Some(s.mean * mult);
                 r.audio_frame_scores = s.per_frame.into_iter()
-                    .map(|opt| opt.map(|v| (v * gain) as f32))
+                    .map(|opt| opt.map(|v| (v * mult) as f32))
                     .collect();
             }
         }

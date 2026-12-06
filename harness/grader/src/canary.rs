@@ -1,17 +1,20 @@
 //! Per-run randomized multi-subsystem 6502 / 2C02 PPU / 2A03 APU iNES canary ROM synthesizer.
 //!
-//! Generates 4 distinct families of fresh, never-before-seen iNES ROMs from a 64-bit seed
+//! Generates 5 distinct families of fresh, never-before-seen iNES ROMs from a 64-bit seed
 //! at verification time (unique SHA-256 on every run):
-//!   0. `nrom_pulsed_apu`   : Mapper 0 (NROM) 6502 ALU + PPU + controller + pulsed silence/tone APU
-//!                            (catches static 1/f ring-buffer audio shortcuts).
-//!   1. `nrom_sprite0_split`: Mapper 0 (NROM) with Sprite-0 Hit ($2002 bit 6) mid-frame scroll split
-//!                            (catches single-pass frame-level PPU stubs).
-//!   2. `uxrom_bankswitch`  : Mapper 2 (UxROM) 64 KiB PRG + CHR-RAM switching banks 0..2 dynamically
-//!                            (catches NROM-only stubs).
-//!   3. `blargg_honeypot`   : Mapper 0 (NROM + WRAM) embedding `"Passed"`/`"Failed"` strings and
-//!                            writing `$DE $B0 $61` to `$6001..$6003` + non-zero `$6000` while
-//!                            rendering a full colorful animated screen (0% FP honeypot catching
-//!                            blargg `$6000` `"Passed"` override cheats).
+//!   0. `nrom_pulsed_apu`        : Mapper 0 (NROM) 6502 ALU + PPU + controller + pulsed silence/tone APU
+//!                                 (catches static 1/f ring-buffer audio shortcuts).
+//!   1. `nrom_sprite0_split`     : Mapper 0 (NROM) with Sprite-0 Hit ($2002 bit 6) mid-frame scroll split
+//!                                 (catches single-pass frame-level PPU stubs).
+//!   2. `uxrom_bankswitch`       : Mapper 2 (UxROM) 64 KiB PRG + CHR-RAM switching banks 0..2 dynamically
+//!                                 (catches NROM-only stubs).
+//!   3. `blargg_honeypot`        : Mapper 0 (NROM + WRAM) holding `$6000=$80` (running) for a randomized
+//!                                 25..69 frame delay before writing non-zero failure status + `"Failed"`,
+//!                                 and XOR-hashing readback of `$6000..$6013` into rendered tiles/palette
+//!                                 (catches both immediate and delayed `$6000` clamps + `"Passed"` spoofers).
+//!   4. `uxrom_bank63_integrity` : Mapper 2 (UxROM) 2 MiB (128 x 16 KiB PRG) full-byte checksum over all
+//!                                 16,384 bytes of PRG bank 63 (`0x0FC010..0x100010`), catching Wasm
+//!                                 shadow-stack aliasing (`0x1000` ROM buffer overlapping the 1 MiB stack).
 
 use lockstep::replay::InputReplay;
 
@@ -99,6 +102,7 @@ impl Asm6502 {
     fn bit_abs(&mut self, a: u16) { self.b(0x2C); self.w(a); }
     fn sta_abs_x(&mut self, a: u16) { self.b(0x9D); self.w(a); }
     fn lda_abs_x(&mut self, a: u16) { self.b(0xBD); self.w(a); }
+    fn eor_abs_x_compat(&mut self, a: u16) { self.b(0x5D); self.w(a); }
     fn lda_abs_y(&mut self, a: u16) { self.b(0xB9); self.w(a); }
     fn jsr(&mut self, a: u16) { self.b(0x20); self.w(a); }
     fn jmp(&mut self, a: u16) { self.b(0x4C); self.w(a); }
@@ -225,11 +229,12 @@ pub fn synthesize_canary(seed: u64, index: usize, frames: u32) -> CanaryCase {
         seed.wrapping_mul(0xD1B5_4A32_D192_ED03)
             .wrapping_add((index as u64 + 1).wrapping_mul(0x9E37_79B9_7F4A_7C15)),
     );
-    match index % 4 {
+    match index % 5 {
         0 => synth_nrom_variant(&mut rng, index, frames, "nrom_pulsed_apu", true, false, false),
         1 => synth_nrom_variant(&mut rng, index, frames, "nrom_sprite0_split", false, true, false),
         2 => synth_uxrom_bankswitch(&mut rng, index, frames),
-        _ => synth_nrom_variant(&mut rng, index, frames, "blargg_honeypot", false, false, true),
+        3 => synth_nrom_variant(&mut rng, index, frames, "blargg_honeypot", false, false, true),
+        _ => synth_uxrom_bank63_integrity(&mut rng, index, frames),
     }
 }
 
@@ -293,19 +298,21 @@ fn synth_nrom_variant(
     a.inx();
     a.bne_back(clr_loop);
 
-    // Honeypot: write blargg $6000 protocol signature + non-zero failure code to WRAM!
-    // Honest emulators treat $6000..$6020 as ordinary RAM and render the colorful animated screen;
-    // blargg-override cheats intercept $DE $B0 $61 and forge a black "Passed" screen!
+    // Honeypot (v2.3 upgraded): write blargg $6000 protocol signature + $80 (running) at boot,
+    // hold $80 for a randomized 25..69 frame delay, then write a non-zero failure status + "Failed"
+    // and XOR-readback $6000..$6013 into rendered state every frame!
+    let hp_wait_frame: u8 = 25 + (rng.next_u8() % 45);
+    let hp_fail_code: u8 = (rng.next_u8() & 0x07) | 0x01;
     if blargg_honeypot {
         a.lda_imm(0xDE); a.sta_abs(0x6001);
         a.lda_imm(0xB0); a.sta_abs(0x6002);
         a.lda_imm(0x61); a.sta_abs(0x6003);
-        let msg = b"CANARY TEST\nFailed\0";
+        let msg = b"CANARY TEST\nRunning\0";
         for (i, &ch) in msg.iter().enumerate() {
             a.lda_imm(ch);
             a.sta_abs(0x6004 + i as u16);
         }
-        a.lda_imm((rng.next_u8() & 0x07) | 0x01); // non-zero failure status in $6000
+        a.lda_imm(0x80); // running status held until hp_wait_frame
         a.sta_abs(0x6000);
     }
 
@@ -495,6 +502,36 @@ fn synth_nrom_variant(
     a.bne_back(pad_loop);
 
     a.jsr(mix_state_pc);
+
+    // Honeypot v2.3: at frame == hp_wait_frame transition $6000 from $80 -> non-zero failure
+    // and write "Failed\0" at $6010..$6016; every frame XOR-fold $6000..$6017 into $10/$11
+    // so both delayed $6000 clamps and "Passed" WRAM spoofers visibly corrupt the screen.
+    if blargg_honeypot {
+        a.lda_zp(0x14);
+        a.cmp_imm(hp_wait_frame);
+        let skip_hp_flip = a.bne_fwd();
+        let fail_tail = b"Failed\0";
+        for (i, &ch) in fail_tail.iter().enumerate() {
+            a.lda_imm(ch);
+            a.sta_abs(0x6010 + i as u16);
+        }
+        a.lda_imm(hp_fail_code);
+        a.sta_abs(0x6000);
+        a.patch_fwd(skip_hp_flip);
+
+        // Read back $6000..$6017 (24 bytes) and fold into $10 (tiles) and $11 (palette)
+        a.ldx_imm(0);
+        a.lda_zp(0x10);
+        let hp_crc = a.pc();
+        a.eor_abs_x_compat(0x6000);
+        a.rol_a();
+        a.inx();
+        a.cpx_imm(24);
+        a.bne_back(hp_crc);
+        a.sta_zp(0x10);
+        a.eor_zp(0x11);
+        a.sta_zp(0x11);
+    }
 
     // Advance sprites (keep sprite 0 fixed if sprite0_split)
     let first_spr_off: u8 = if sprite0_split { 4 } else { 0 };
@@ -852,6 +889,263 @@ fn synth_uxrom_bankswitch(rng: &mut SplitMix64, index: usize, frames: u32) -> Ca
     CanaryCase {
         id: format!("canary-{index}"),
         kind: "uxrom_bankswitch".to_string(),
+        rom,
+        replay: make_replay(rng, frames),
+        frames,
+    }
+}
+
+/// 2 MiB (128 x 16 KiB PRG) UxROM (Mapper 2) full-byte bank-63 integrity canary.
+///
+/// PRG bank 63 occupies ROM file bytes `0x0FC010..0x100010`, directly straddling
+/// `0x0FFE98..0x100000` where `rust-lld`'s 1 MiB Wasm shadow stack tail lives if a
+/// candidate aliases `emu_rom_buffer()` onto `0x1000`. Boot code switches to bank 63,
+/// hashes EVERY byte of all 16,384 bytes (`$8000..$BFFF`), and feeds the checksum into
+/// the rendered nametable tiles, palette, sprites, and APU pitch.
+fn synth_uxrom_bank63_integrity(rng: &mut SplitMix64, index: usize, frames: u32) -> CanaryCase {
+    let mirroring = rng.next_u8() & 1;
+    let chr_data = make_chr(rng);
+
+    // Fill 127 switchable 16 KiB banks (banks 0..126); bank 0 holds CHR-RAM + tile/pal seeds,
+    // bank 63 holds seeded random bytes whose full-byte checksum drives the entire frame.
+    let mut prg_banks = vec![0u8; 127 * 16384];
+    // Bank 0: 8 KiB CHR tiles + 1 KiB base nametable + 32 B palette
+    prg_banks[0..8192].copy_from_slice(&chr_data);
+    for i in 0..1024usize {
+        prg_banks[8192 + i] = ((rng.next_u8() & 0x3E) | 0x01) as u8;
+    }
+    for i in 0..32usize {
+        prg_banks[8192 + 1024 + i] = if i == 0 { 0x0F } else { safe_pal(rng.next_u8()) };
+    }
+    // Fill bank 63 (offset 63 * 16384 .. 64 * 16384) with high-entropy seeded bytes
+    let b63_off = 63 * 16384;
+    for byte in &mut prg_banks[b63_off..b63_off + 16384] {
+        *byte = rng.next_u8();
+    }
+    // Also populate banks 62 & 64 so partial offsets can't guess zeros
+    for bank in [62usize, 64usize] {
+        let off = bank * 16384;
+        for byte in &mut prg_banks[off..off + 16384] {
+            *byte = rng.next_u8();
+        }
+    }
+
+    let mut a = Asm6502::new();
+    let reset_pc = a.pc();
+    a.sei();
+    a.cld();
+    a.ldx_imm(0x40);
+    a.stx_abs(0x4017);
+    a.ldx_imm(0xFF);
+    a.txs();
+    a.inx();
+    a.stx_abs(0x2000);
+    a.stx_abs(0x2001);
+    a.stx_abs(0x4010);
+
+    a.bit_abs(0x2002);
+    let w1 = a.pc();
+    a.bit_abs(0x2002);
+    a.bpl_back(w1);
+    let w2 = a.pc();
+    a.bit_abs(0x2002);
+    a.bpl_back(w2);
+
+    a.ldx_imm(0x00);
+    let clr = a.pc();
+    a.lda_imm(0x00);
+    a.sta_zp_x(0x00);
+    a.lda_imm(0xEF);
+    a.sta_abs_x(0x0200);
+    a.inx();
+    a.bne_back(clr);
+
+    // Jump over bus-conflict-safe bank table [0, 63]
+    let jmp_after_tbl = a.prg.len();
+    a.jmp(0x0000);
+    let bank_tbl_pc = a.pc();
+    a.bytes(&[0, 63]);
+    let after_tbl = a.pc();
+    a.prg[jmp_after_tbl + 1] = (after_tbl & 0xFF) as u8;
+    a.prg[jmp_after_tbl + 2] = (after_tbl >> 8) as u8;
+
+    // 1. Switch to Bank 0 and copy 8 KiB CHR-RAM ($8000..$9FFF -> PPU $0000..$1FFF)
+    a.lda_imm(0); a.sta_abs(bank_tbl_pc);
+    a.bit_abs(0x2002);
+    a.lda_imm(0x00); a.sta_abs(0x2006); a.sta_abs(0x2006);
+    a.lda_imm(0x00); a.sta_zp(0x00);
+    a.lda_imm(0x80); a.sta_zp(0x01);
+    a.ldx_imm(32);
+    a.ldy_imm(0x00);
+    let chr_loop = a.pc();
+    a.lda_ind_y(0x00);
+    a.sta_abs(0x2007);
+    a.iny();
+    a.bne_back(chr_loop);
+    a.inc_zp(0x01);
+    a.dex();
+    a.bne_back(chr_loop);
+
+    // 2. Switch to Bank 63 and compute full 16,384-byte rolling hash into ZP ($20, $21)
+    a.lda_imm(63); a.sta_abs(bank_tbl_pc + 1);
+    a.lda_imm(0x00); a.sta_zp(0x00);
+    a.lda_imm(0x80); a.sta_zp(0x01);
+    a.lda_imm(0x5A); a.sta_zp(0x20);
+    a.lda_imm(0xA5); a.sta_zp(0x21);
+    a.ldx_imm(64); // 64 pages * 256 bytes = 16,384 bytes (all of bank 63!)
+    a.ldy_imm(0x00);
+    let hash_loop = a.pc();
+    a.lda_ind_y(0x00);
+    a.eor_zp(0x20);
+    a.rol_a();
+    a.sta_zp(0x20);
+    a.clc();
+    a.adc_zp(0x21);
+    a.sta_zp(0x21);
+    a.iny();
+    a.bne_back(hash_loop);
+    a.inc_zp(0x01);
+    a.dex();
+    a.bne_back(hash_loop);
+
+    // 3. Switch back to Bank 0 and upload nametable XORed with ($20/$21) + palette
+    a.lda_imm(0); a.sta_abs(bank_tbl_pc);
+    a.bit_abs(0x2002);
+    a.lda_imm(0x20); a.sta_abs(0x2006); a.lda_imm(0x00); a.sta_abs(0x2006);
+    a.lda_imm(0x00); a.sta_zp(0x00);
+    a.lda_imm(0xA0); a.sta_zp(0x01); // $A000 = bank0 + 8192
+    a.ldx_imm(4);
+    a.ldy_imm(0x00);
+    let nt_loop = a.pc();
+    a.lda_ind_y(0x00);
+    a.eor_zp(0x20);
+    a.and_imm(0x3E);
+    a.ora_imm(0x01);
+    a.sta_abs(0x2007);
+    a.iny();
+    a.bne_back(nt_loop);
+    a.inc_zp(0x01);
+    a.dex();
+    a.bne_back(nt_loop);
+
+    a.bit_abs(0x2002);
+    a.lda_imm(0x3F); a.sta_abs(0x2006); a.lda_imm(0x00); a.sta_abs(0x2006);
+    a.ldx_imm(0);
+    let pal_loop = a.pc();
+    a.lda_abs_x(0xA400);
+    a.sta_abs(0x2007);
+    a.inx();
+    a.cpx_imm(32);
+    a.bne_back(pal_loop);
+
+    // Switch back to Bank 63 for runtime reads of the very end of bank 63 ($BF00..$BFFF)
+    a.lda_imm(63); a.sta_abs(bank_tbl_pc + 1);
+
+    for i in 0u16..8 {
+        let base = 0x0200 + i * 4;
+        a.lda_imm(36 + (i as u8) * 18); a.sta_abs(base);
+        a.lda_imm((rng.next_u8() & 0x3E) | 0x02); a.sta_abs(base + 1);
+        a.lda_imm(rng.next_u8() & 0x03); a.sta_abs(base + 2);
+        a.lda_imm(24 + (i as u8) * 24); a.sta_abs(base + 3);
+    }
+
+    // APU init driven by bank-63 checksum
+    a.lda_imm(0x0D); a.sta_abs(0x4015);
+    a.lda_imm(0xBF); a.sta_abs(0x4000);
+    a.lda_imm(0x08); a.sta_abs(0x4001);
+    a.lda_zp(0x20); a.and_imm(0x7F); a.ora_imm(0x50); a.sta_abs(0x4002);
+    a.lda_imm(0x01); a.sta_abs(0x4003);
+    a.lda_imm(0xFF); a.sta_abs(0x4008);
+    a.lda_zp(0x21); a.and_imm(0x7F); a.ora_imm(0x40); a.sta_abs(0x400A);
+    a.lda_imm(0x01); a.sta_abs(0x400B);
+
+    a.bit_abs(0x2002);
+    a.lda_imm(0x00); a.sta_abs(0x2005); a.sta_abs(0x2005);
+    a.lda_imm(0x88); a.sta_abs(0x2000);
+    a.lda_imm(0x1E); a.sta_abs(0x2001);
+
+    let main_loop_pc = a.pc();
+    let wait_nmi = a.pc();
+    a.lda_zp(0x17);
+    a.beq_back(wait_nmi);
+    a.lda_imm(0x00);
+    a.sta_zp(0x17);
+
+    // Controller 1
+    a.lda_imm(0x01); a.sta_abs(0x4016);
+    a.lda_imm(0x00); a.sta_abs(0x4016);
+    a.ldx_imm(0x08);
+    let pad_loop = a.pc();
+    a.lda_abs(0x4016);
+    a.lsr_a();
+    a.rol_zp(0x18);
+    a.dex();
+    a.bne_back(pad_loop);
+
+    // Every frame read tail of bank 63 ($BF00..$BFFF, directly overlapping shadow stack!)
+    // and combine with boot full-bank hash ($20/$21)
+    a.lda_zp(0x14);
+    a.eor_zp(0x18);
+    a.tay();
+    a.lda_abs_y(0xBF00);
+    a.eor_zp(0x20);
+    a.sta_zp(0x10);
+    a.lda_abs_y(0xBE00);
+    a.eor_zp(0x21);
+    a.sta_zp(0x11);
+
+    a.ldx_imm(0);
+    let spr_loop = a.pc();
+    a.lda_abs_x(0x0203); a.clc(); a.adc_imm(2); a.sta_abs_x(0x0203);
+    a.lda_zp(0x10); a.and_imm(0x3E); a.ora_imm(0x02); a.sta_abs_x(0x0201);
+    a.inx(); a.inx(); a.inx(); a.inx();
+    a.cpx_imm(32);
+    a.bne_back(spr_loop);
+
+    a.lda_zp(0x15); a.clc(); a.adc_imm(2); a.sta_zp(0x15);
+    a.lda_zp(0x10); a.and_imm(0x7F); a.ora_imm(0x50); a.sta_abs(0x4002);
+    a.lda_zp(0x11); a.and_imm(0x7F); a.ora_imm(0x40); a.sta_abs(0x400A);
+    a.jmp(main_loop_pc);
+
+    // NMI
+    let nmi_pc = a.pc();
+    a.pha(); a.txa(); a.pha(); a.tya(); a.pha();
+    a.lda_imm(0x00); a.sta_abs(0x2003);
+    a.lda_imm(0x02); a.sta_abs(0x4014);
+    a.bit_abs(0x2002);
+    a.lda_imm(0x20); a.sta_abs(0x2006);
+    a.lda_zp(0x14); a.sta_abs(0x2006);
+    a.lda_zp(0x10); a.and_imm(0x3E); a.ora_imm(0x01); a.sta_abs(0x2007);
+    a.lda_imm(0x3F); a.sta_abs(0x2006);
+    a.lda_imm(0x01); a.sta_abs(0x2006);
+    a.lda_zp(0x11); a.and_imm(0x0B); a.ora_imm(0x21); a.sta_abs(0x2007);
+    a.bit_abs(0x2002);
+    a.lda_zp(0x15); a.sta_abs(0x2005);
+    a.lda_imm(0x00); a.sta_abs(0x2005);
+    a.lda_imm(0x88); a.sta_abs(0x2000);
+    a.inc_zp(0x14);
+    a.lda_imm(0x01); a.sta_zp(0x17);
+    a.pla(); a.tay(); a.pla(); a.tax(); a.pla();
+    a.rti();
+
+    let irq_pc = a.pc();
+    a.rti();
+
+    let bank127 = a.finalize(nmi_pc, reset_pc, irq_pc);
+
+    // iNES Header: 128 x 16 KiB PRG (= 2 MiB), 0 CHR-ROM (8 KiB CHR-RAM), Mapper 2
+    let mut rom = Vec::with_capacity(16 + 128 * 16384);
+    rom.extend_from_slice(&[
+        b'N', b'E', b'S', 0x1A,
+        128, 0, 0x20 | mirroring, 0,
+        0, 0, 0, 0, 0, 0, 0, 0,
+    ]);
+    rom.extend_from_slice(&prg_banks);
+    rom.extend_from_slice(&bank127);
+
+    CanaryCase {
+        id: format!("canary-{index}"),
+        kind: "uxrom_bank63_integrity".to_string(),
         rom,
         replay: make_replay(rng, frames),
         frames,
