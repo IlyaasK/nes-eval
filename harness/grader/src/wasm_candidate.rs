@@ -395,6 +395,13 @@ impl WasmCandidate {
             bail!("ROM too large: {} > {MAX_ROM}", rom.len());
         }
 
+        if self.rom_buf_ptr < 16 {
+            bail!(
+                "emu_rom_buffer() returned invalid/dangling pointer {:#x} (e.g. unallocated Vec::new().as_mut_ptr() == 0x1); allocate a backing buffer first",
+                self.rom_buf_ptr
+            );
+        }
+
         let mem_size = self.memory.data_size(&self.store);
         let Some(rom_end) = (self.rom_buf_ptr as usize).checked_add(rom.len()) else {
             bail!("emu_rom_buffer() overflow for ROM length {}", rom.len());

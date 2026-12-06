@@ -19,8 +19,8 @@
       "bytes": 334
     },
     "nes-eval/environment/docker-compose.yaml": {
-      "sha256": "b3f990e3a508b8fd337092dd683237e283be734504c6f7c4c289d7f8041a9159",
-      "bytes": 1538
+      "sha256": "207350c563a19e75fdd3a93d41bddac870efd4d64f0f81f206ad36efd6992147",
+      "bytes": 1508
     },
     "nes-eval/instruction.md": {
       "sha256": "b0eae2fbde8b7d7b5a470117749455dce38b0d52b71402298f55a9b91f4496a6",

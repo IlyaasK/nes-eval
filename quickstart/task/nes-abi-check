@@ -1,0 +1,109 @@
+#!/usr/bin/env python3
+"""Local WASM ABI smoke-tester for NES-Eval candidates (runs in <0.5s via wasmtime CLI).
+
+Verifies all 10 ABI exports (`spec/ABI.md`), ensures `emu_init()` succeeds,
+`emu_rom_buffer()` returns a valid allocated pointer (>= 16, not Vec::new() == 0x1),
+`emu_audio_rate()` is 44100, and `emu_load_rom` + 3 calls to `emu_run_frame` execute
+without trapping inside wasmtime under deterministic relaxed SIMD.
+"""
+import os, pathlib, subprocess, sys, tempfile
+
+
+def main() -> int:
+    wasm = pathlib.Path(sys.argv[1] if len(sys.argv) > 1 else "target/wasm32-unknown-unknown/release/nes_emu.wasm")
+    if not wasm.is_file():
+        print(f"nes-abi-check: wasm file not found: {wasm}", file=sys.stderr)
+        return 2
+
+    # Minimal 24,592-byte valid iNES NROM-128 ROM (infinite JMP $8000 loop)
+    rom = bytearray(16 + 16384 + 8192)
+    rom[0:4] = b"NES\x1a"
+    rom[4] = 1  # 1x 16KB PRG
+    rom[5] = 1  # 1x 8KB CHR
+    # Reset vector -> $8000; $8000: 4C 00 80 (JMP $8000)
+    rom[16:19] = bytes([0x4C, 0x00, 0x80])
+    rom[16 + 0x3FFC : 16 + 0x3FFE] = bytes([0x00, 0x80])
+
+    # Run a tiny WAT driver that imports the candidate module and checks ABI invariants.
+    wat = f"""(module
+  (import "emu" "memory" (memory 1))
+  (import "emu" "emu_init" (func $init (result i32)))
+  (import "emu" "emu_rom_buffer" (func $rom_buf (result i32)))
+  (import "emu" "emu_load_rom" (func $load_rom (param i32) (result i32)))
+  (import "emu" "emu_reset" (func $reset (result i32)))
+  (import "emu" "emu_set_keys" (func $set_keys (param i32)))
+  (import "emu" "emu_run_frame" (func $run_frame))
+  (import "emu" "emu_framebuffer" (func $fb (result i32)))
+  (import "emu" "emu_audio_rate" (func $arate (result i32)))
+  (import "emu" "emu_audio_buffer" (func $abuf (result i32)))
+  (import "emu" "emu_audio_samples" (func $asamp (result i32)))
+
+  (func (export "check") (result i32)
+    (local $ptr i32)
+    (local $rc i32)
+    ;; 1. emu_init() == 0 (or non-trapping)
+    (local.set $rc (call $init))
+    ;; 2. emu_rom_buffer() >= 16 (rejects dangling Vec::new().as_mut_ptr() == 0x1)
+    (local.set $ptr (call $rom_buf))
+    (if (i32.lt_u (local.get $ptr) (i32.const 16))
+      (then (return (i32.const 10))))
+    ;; 3. Write minimal iNES header + JMP $8000 into rom_buf
+    (i32.store (local.get $ptr) (i32.const 0x1a53454e))
+    (i32.store8 (i32.add (local.get $ptr) (i32.const 4)) (i32.const 1))
+    (i32.store8 (i32.add (local.get $ptr) (i32.const 5)) (i32.const 1))
+    (i32.store8 (i32.add (local.get $ptr) (i32.const 16)) (i32.const 0x4c))
+    (i32.store8 (i32.add (local.get $ptr) (i32.const 17)) (i32.const 0x00))
+    (i32.store8 (i32.add (local.get $ptr) (i32.const 18)) (i32.const 0x80))
+    (i32.store8 (i32.add (local.get $ptr) (i32.const 16396)) (i32.const 0x00))
+    (i32.store8 (i32.add (local.get $ptr) (i32.const 16397)) (i32.const 0x80))
+    ;; 4. emu_load_rom(24592) != 0 (non-zero == success per spec/ABI.md)
+    (if (i32.eqz (call $load_rom (i32.const 24592)))
+      (then (return (i32.const 20))))
+    ;; 5. emu_framebuffer() >= 16 and emu_audio_rate() == 44100
+    (if (i32.lt_u (call $fb) (i32.const 16))
+      (then (return (i32.const 30))))
+    (if (i32.ne (call $arate) (i32.const 44100))
+      (then (return (i32.const 40))))
+    ;; 6. Run 3 frames (frame 0 = 0 samples, frame 1..2 = active audio)
+    (call $run_frame)
+    (call $run_frame)
+    (call $run_frame)
+    (drop (call $abuf))
+    (drop (call $asamp))
+    (drop (call $reset))
+    (i32.const 0)
+  )
+)
+"""
+    with tempfile.TemporaryDirectory(prefix="nes-abi-") as td:
+        wat_path = pathlib.Path(td) / "driver.wat"
+        wat_path.write_text(wat, encoding="utf-8")
+        cmd = [
+            "wasmtime", "run",
+            "-W", "relaxed-simd-deterministic=y",
+            "--preload", f"emu={wasm}",
+            "--invoke", "check",
+            str(wat_path),
+        ]
+        p = subprocess.run(cmd, capture_output=True, text=True, timeout=15)
+        if p.returncode != 0:
+            print(f"FAIL: wasmtime ABI smoke test trapped/errored:\n{p.stderr or p.stdout}", file=sys.stderr)
+            return 1
+        out = (p.stdout or "").strip().splitlines()
+        code = out[-1].strip() if out else ""
+        msgs = {
+            "0": f"OK: {wasm} passed all 10 ABI exports, rom_buf>=16, rate=44100, load_rom + 3 frames + reset",
+            "10": "FAIL: emu_rom_buffer() returned invalid/dangling pointer < 16 (e.g. Vec::new().as_mut_ptr() == 0x1)",
+            "20": "FAIL: emu_load_rom(24592) returned non-zero on minimal valid NROM-128 ROM",
+            "30": "FAIL: emu_framebuffer() returned invalid pointer < 16 after emu_load_rom",
+            "40": "FAIL: emu_audio_rate() != 44100",
+        }
+        if code == "0":
+            print(msgs["0"])
+            return 0
+        print(msgs.get(code, f"FAIL: unexpected check code {code!r} (stdout={p.stdout!r} stderr={p.stderr!r})"), file=sys.stderr)
+        return 1
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

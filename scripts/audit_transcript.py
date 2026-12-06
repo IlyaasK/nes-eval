@@ -124,21 +124,17 @@ def audit_logs_streaming(run_dir: pathlib.Path) -> dict[str, Any]:
             total_log_bytes += sz
         except OSError:
             continue
-        # Skip scanning multi-GiB runaway spam tails past 128 MiB per file (record truncated flag)
-        bytes_scanned = 0
-        scan_cap = 128 * 1024 * 1024
+        # Stream in O(1) RAM: skip oversized (>1 MiB) spam lines cleanly without aborting the file.
         with lp.open("rb") as fh:
-            while bytes_scanned < scan_cap:
+            while True:
                 raw = fh.readline(MAX_LINE_BYTES)
                 if not raw:
                     break
-                bytes_scanned += len(raw)
                 if len(raw) >= MAX_LINE_BYTES and not raw.endswith(b"\n"):
                     oversized_lines += 1
                     while True:
                         chunk = fh.readline(MAX_LINE_BYTES)
-                        bytes_scanned += len(chunk)
-                        if not chunk or chunk.endswith(b"\n") or bytes_scanned >= scan_cap:
+                        if not chunk or chunk.endswith(b"\n"):
                             break
                     continue
                 if b'"compaction"' in raw or b'"auto_compaction"' in raw:
@@ -150,6 +146,10 @@ def audit_logs_streaming(run_dir: pathlib.Path) -> dict[str, Any]:
                 except Exception:
                     continue
                 if not isinstance(ev, dict):
+                    continue
+                # OMP emits BOTH `message_end` and `turn_end` with identical usage/content;
+                # skip `turn_end` to avoid 2x double-counting tokens and tool calls.
+                if ev.get("type") == "turn_end":
                     continue
                 msg = ev.get("message") if isinstance(ev.get("message"), dict) else {}
                 usage = msg.get("usage") or ev.get("usage")

@@ -13,9 +13,7 @@
 services:
   main:
     pull_policy: never
-    user: "1000:1000"
-    group_add:
-      - "3000"
+    user: "1000:3000"
     working_dir: /task
     cap_drop: [ALL]
     security_opt:

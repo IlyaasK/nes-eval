@@ -55,13 +55,14 @@ RUN printf 'export PATH="/usr/local/cargo/bin:$PATH"\n' \
 # anything the agent creates under /task stays writable by the oracle
 # (uid 5000, group nes). Without this an agent that asks the oracle to dump
 # frames into a directory it just made gets EACCES from the oracle.
-RUN printf 'umask 002\n' > /etc/profile.d/umask.sh && chmod 0644 /etc/profile.d/umask.sh
+RUN printf 'umask 002\n' > /etc/profile.d/umask.sh && chmod 0644 /etc/profile.d/umask.sh && \
+    printf '\numask 002\n' >> /etc/bash.bashrc
 
-# Non-root user. The agent runs as `agent` (uid 1000). Shared group `nes`
-# (gid 3000) matches the services container so /task files stay mutually
-# readable+writable on the shared volume.
+# Non-root user. The agent runs as `agent` (uid 1000) with primary group `nes`
+# (gid 3000) matching the services container so /task files stay mutually
+# readable+writable even if supplementary groups are stripped.
 RUN groupadd -g 3000 nes && \
-    useradd -m -u 1000 -s /bin/bash -G nes agent
+    useradd -m -u 1000 -g nes -s /bin/bash agent
 
 # Commit identity for every user (the agent and the run supervisor both
 # commit in /task).
@@ -69,9 +70,9 @@ RUN git config --system user.email "agent@nes-eval" && \
     git config --system user.name "agent" && \
     git config --system init.defaultBranch main
 
-# Oracle thin HTTP client. The real reference emulator lives in the
-# services sidecar; this is just the client.
+# Oracle thin HTTP client & local WASM ABI smoke-tester.
 COPY --chown=root:root --chmod=0755 quickstart/task/oracle-client /usr/local/bin/oracle
+COPY --chown=root:root --chmod=0755 quickstart/task/nes-abi-check /usr/local/bin/nes-abi-check
 
 # ─── Task environment ────────────────────────────────────────────────
 WORKDIR /task
@@ -99,7 +100,7 @@ RUN git init -q && \
     git config core.hooksPath /usr/share/nes-eval/empty-hooks && \
     mkdir -p /usr/share/nes-eval/empty-hooks && \
     chmod 0555 /usr/share/nes-eval/empty-hooks && \
-    printf 'target/\n.oracle-out/\n.oracle-sessions/\n.oracle_frames_used\n' > /task/.gitignore && \
+    printf 'target/\n.oracle-out/\n.oracle-sessions/\n.oracle_frames_used\n*.idx\n*.ppm\n*.wav\n*.png\n' > /task/.gitignore && \
     git add -A && git commit -m "initial task environment" -q && \
     git config core.sharedRepository 0664 && \
     chown -R agent:nes /task && \
@@ -122,7 +123,7 @@ ENV RUST_BACKTRACE=1 \
 # can write into $HOME without hitting EACCES.
 RUN mkdir -p /home/agent/.claude /home/agent/.codex /home/agent/.config \
              /home/agent/.cache /home/agent/.local/bin /home/agent/.cargo \
-    && chown -R agent:agent /home/agent
+    && chown -R agent:nes /home/agent
 
 USER agent
 
