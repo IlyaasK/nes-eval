@@ -536,6 +536,7 @@ class Handler(BaseHTTPRequestHandler):
                 [ORACLE, *args], cwd=cwd,
                 capture_output=True, text=True,
                 timeout=MAX_WALL_SECONDS, env=CHILD_ENV,
+                umask=0o002,
             )
             out, err, rc = proc.stdout, proc.stderr, proc.returncode
         except subprocess.TimeoutExpired as e:

@@ -160,6 +160,19 @@ def audit_logs_streaming(run_dir: pathlib.Path) -> dict[str, Any]:
                     tokens["cacheRead"] += int(usage.get("cacheRead") or usage.get("cached_input_tokens") or 0)
                 if msg.get("role") == "toolResult" and msg.get("toolName") == "edit" and msg.get("isError"):
                     edit_errors += 1
+                # Also handle agy stream-json `step_update` tool events
+                su = ev.get("step_update") if ev.get("event") == "step_update" and isinstance(ev.get("step_update"), dict) else None
+                if su and su.get("step_type") == "tool" and su.get("state") == "DONE":
+                    tname = str(su.get("tool_name") or "")
+                    tinfo = su.get("tool_info") if isinstance(su.get("tool_info"), dict) else {}
+                    tinput = tinfo.get("parameters") or su.get("tool_input") or {}
+                    if tname in ("edit_file", "write_file", "edit"):
+                        edit_calls += 1
+                    elif tname in ("run_command", "bash"):
+                        bash_calls += 1
+                        cmd_s = str(tinput.get("CommandLine") or tinput.get("command") or "") if isinstance(tinput, dict) else str(tinput)
+                        if "oracle " in cmd_s or "oracle\n" in cmd_s:
+                            oracle_calls += 1
                 content = msg.get("content")
                 if isinstance(content, list):
                     for part in content:

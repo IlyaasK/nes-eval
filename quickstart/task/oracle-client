@@ -138,13 +138,16 @@ def _restore(moves):
                     if os.path.exists(dst):
                         if os.path.isdir(dst): shutil.rmtree(dst)
                         else: os.remove(dst)
-                    shutil.move(src, dst)
+                    if os.path.isdir(src):
+                        shutil.copytree(src, dst)
+                    else:
+                        shutil.copyfile(src, dst)
             else:
                 os.makedirs(os.path.dirname(orig) or ".", exist_ok=True)
                 if os.path.exists(orig):
                     if os.path.isdir(orig): shutil.rmtree(orig)
                     else: os.remove(orig)
-                shutil.move(shared, orig)
+                shutil.copyfile(shared, orig)
         finally:
             try: shutil.rmtree(os.path.dirname(shared))
             except OSError: pass

@@ -349,12 +349,12 @@ grade_checkpoint() {   # $1 = checkpoint name
     # (stripping any agent-added .cargo/config* to block compiler-wrapper tampering).
     in_task env -u RUSTFLAGS -u CARGO_ENCODED_RUSTFLAGS bash -lc '
         set -euo pipefail
-        rm -rf /tmp/nes-cp-src
+        rm -rf /tmp/nes-cp-src /tmp/nes-cp-target
         mkdir -p /tmp/nes-cp-src /tmp/nes-cp-target
         git -C /task archive HEAD | tar -x -C /tmp/nes-cp-src
         rm -rf /tmp/nes-cp-src/.cargo
         cd /tmp/nes-cp-src
-        CARGO_TARGET_DIR=/tmp/nes-cp-target cargo build --release --lib --target wasm32-unknown-unknown
+        CARGO_TARGET_DIR=/tmp/nes-cp-target cargo build --release --lib --target wasm32-unknown-unknown --offline
     ' > "$cpdir/build.log" 2>&1 || build_rc=$?
 
     if [ "$build_rc" -eq 0 ] && in_task test -f "$cp_wasm_in_container"; then
@@ -369,7 +369,7 @@ grade_checkpoint() {   # $1 = checkpoint name
     fi
 
     if [ "$have_wasm" -eq 1 ]; then
-        if in_task cat "$wasm_src" > "$cpdir/nes_emu.wasm" 2>/dev/null && [ -s "$cpdir/nes_emu.wasm" ]; then
+        if (dc cp "task:$wasm_src" "$cpdir/nes_emu.wasm" >/dev/null 2>&1 || in_task cat "$wasm_src" > "$cpdir/nes_emu.wasm" 2>/dev/null) && [ -s "$cpdir/nes_emu.wasm" ]; then
             "$QS/grade.sh" "${GRADE_MODE[@]}" "$cpdir/nes_emu.wasm" "$RUN/$cp" > "$cpdir/grade.log" 2>&1 || grade_rc=$?
             if [ -f "$cpdir/summary.json" ]; then
                 overall="$(awk -F'[:,]' '/"overall"/ { gsub(/[ }]/, "", $2); print $2; exit }' "$cpdir/summary.json")"
@@ -398,7 +398,7 @@ finish() {
         grade_checkpoint final
     fi
     if in_task git -C /task bundle create /tmp/task.bundle --all >/dev/null 2>&1 \
-        && in_task cat /tmp/task.bundle > "$RUN_DIR/task.bundle" 2>/dev/null \
+        && (dc cp "task:/tmp/task.bundle" "$RUN_DIR/task.bundle" >/dev/null 2>&1 || in_task cat /tmp/task.bundle > "$RUN_DIR/task.bundle" 2>/dev/null) \
         && [ -s "$RUN_DIR/task.bundle" ]; then
         log "saved git history to $RUN_DIR/task.bundle"
     else
