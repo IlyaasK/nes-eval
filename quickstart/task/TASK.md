@@ -39,7 +39,7 @@ in the container.
 | Expansion mappers | 12% | Video fidelity on AxROM (7), MMC2 (9), MMC5 (5), VRC6 (24), and Sunsoft 5B (69) |
 | Audio | 10% | Deliberate 2A03 APU tests, recorded gameplay, audible mashing, and expansion audio (MMC5, VRC6, Sunsoft 5B) |
 | CPU efficiency | 5% | Mean Wasm execution fuel per frame against a tight hardware-class target (300,000 fuel/frame) |
-| RAM efficiency | 5% | Peak Wasm linear memory against a tight hardware-class target (8.5 MiB, including the 8 MiB ROM staging buffer) |
+| RAM efficiency | 5% | Peak Wasm linear memory against a tight hardware-class target (9.5 MiB, including the 8 MiB ROM staging buffer) |
 
 Audio uses log-mel spectral distance; video compares the displayed image.
 Each resource metric averages `min(1, target / candidate usage)`

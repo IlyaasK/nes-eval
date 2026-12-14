@@ -33,11 +33,9 @@ WAVs, and `summary.json` with the overall score.
 
 Some CLIs (codex) refresh model, plugin and workspace-routing data over
 several small HTTP calls before the first turn. On a host where Docker's
-bridge networking is slow or lossy for those (here: ~2.4 s added per
-request against 0.23 s from the host, with occasional stalls), they fail
-with errors like *"workspace routing discovery timed out"*. Use the
-host-network override, which puts both containers on the host's network
-namespace and moves the oracle onto the host's loopback:
+outbound `egress` bridge suffers IPv6 AAAA lookup timeouts or PMTUD/MTU
+blackholing (adding ~2.4 s per request or stalling outright), enable the
+bridge-tuning override:
 
 ```bash
 export COMPOSE_FILE=docker-compose.yml:docker-compose.host-net.yml
@@ -45,21 +43,23 @@ docker compose up -d --build
 export COMPOSE_FILE          # run-agent.sh inherits it for its execs
 ```
 
-Trade-off: the container can reach anything on the host's loopback, so
-isolation is weaker than the default bridge. Prefer the default unless
-your agent CLI needs this.
+This tunes ONLY the `proxy` container (explicit IPv4 DNS, IPv6 disabled) and
+the `egress` bridge MTU (`1420`), while keeping `task` and `services` strictly
+on the `internal: true` `oracle` network so every outbound request still passes
+through `tinyproxy`'s allowlist (`proxy/allowlist.txt`). Never attach `task` to
+`network_mode: host`, which bypasses the egress allowlist and exposes host
+loopback services.
 
 ## The environment
 
-`docker compose up -d --build` starts two containers:
+`docker compose up -d --build` starts three containers:
 
 | Service | Image | What |
 |---|---|---|
-| `task` | `nes-eval-task` | Where the agent works, as uid 1000 `agent` in `/task`. Rust 1.96 + `wasm32-unknown-unknown`, wasmtime (pinned), clang/lld, cmake, cc65 (6502 assembler / disassembler), python3 + numpy/scipy, xxd/jq/file, git. Read-only `/task/TASK.md`, `/task/spec/` (ABI, palette, hardware docs in `spec/docs/`) and `/task/dev-roms/`. `/task` is a git repo whose hooks directory is root-owned and empty. |
-| `services` | `nes-eval-services` | The oracle: the reference emulator (`reference/nes-ref.wasm`, the grader's reference) behind an HTTP API on `:8001`. On an internal network shared only with `task`; no internet. |
+| `task` | `nes-eval-task` | Where the agent works, as uid 1000 `agent` in `/task`. Rust 1.96 + `wasm32-unknown-unknown`, wasmtime (pinned), clang/lld, cmake, cc65 (6502 assembler / disassembler), python3 + numpy/scipy, xxd/jq/file, git. Read-only `/task/TASK.md`, `/task/spec/` (ABI, palette, hardware docs in `spec/docs/`) and `/task/dev-roms/`. Attached ONLY to the `internal: true` `oracle` network (no direct internet); model API traffic routes via `HTTPS_PROXY=http://proxy:8888`. `/task` is a git repo whose hooks directory is root-owned and empty. |
+| `services` | `nes-eval-services` | The oracle: the reference emulator (`reference/nes-ref.wasm`, the grader's reference) behind an HTTP API on `:8001`. On the `internal: true` `oracle` network shared only with `task`; no internet. |
+| `proxy` | `nes-eval-proxy` | Default-deny `tinyproxy` bridging `oracle` and `egress`, allowing HTTPS `CONNECT` (port 443) only to model API hosts listed in `proxy/allowlist.txt`. |
 
-`task` is also on the default network so an agent CLI can reach its model
-API; TASK.md tells the agent not to use the internet, nothing enforces it.
 Two named volumes persist across `docker compose down`: `task-work`
 (`/task`, the agent's work and its git history) and `agent-home`
 (`/home/agent`, an installed agent CLI and its login). `docker compose
@@ -153,10 +153,14 @@ the host:
   "continue working" prompt (`$AGENT_CONTINUE_CMD`, default
   `$AGENT_CMD`), until the time is up, when it is stopped;
 - commits `/task` (`git add -A && git commit`) every 30 minutes;
-- every 4 hours and at the end, builds the candidate in the container with
-  the canonical `cargo build --release --lib --target wasm32-unknown-unknown`,
-  copies `nes_emu.wasm` out and grades it into `results/<run>/<checkpoint>/`
-  (`checkpoint.json` there records the commit, build status and score);
+- every 4 hours and at the end, extracts ONLY `Cargo.toml`, `Cargo.lock`, and
+  `src/` out of `task` via `docker cp` (auditing and rejecting symlinks,
+  `.cargo/`, `build.rs`, proc-macros, and path/git deps on the host), builds
+  the candidate offline inside an isolated `--network none` build container
+  (`nes-eval-harbor-verifier:latest` by default), and grades `nes_emu.wasm`
+  into `results/<run>/<checkpoint>/` with `--deterministic-fuel`,
+  `--commercial-only`, `--strict-unseen`, and a per-run `--canary-seed`
+  (`checkpoint.json` records the commit, audit/build status and score);
 - writes `results/<run>/run.log`, one `agent-NNN.log` per invocation,
   `run.json` (summary) and `task.bundle` (the agent's git history).
 
@@ -233,6 +237,6 @@ AGENT_CMD='bash -c "date >> notes.txt; sleep 20" _' \
 
 ## What's not included
 
-Per-model CLI images, an egress allowlist for the task container, and
-remote checkpoint storage. `task/Dockerfile`, `task/TASK.md` and
-`run-agent.sh` are the starting points for building them.
+Per-model CLI images and remote checkpoint storage. `task/Dockerfile`,
+`task/TASK.md`, `proxy/allowlist.txt`, and `run-agent.sh` are the starting
+points for building them.

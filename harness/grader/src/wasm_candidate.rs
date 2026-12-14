@@ -21,6 +21,9 @@ use lockstep::palette::index_to_rgba;
 use lockstep::{Reference, NES_PIXELS};
 
 const MAX_ROM: usize = 8 * 1024 * 1024;
+/// Hard per-load fuel cap (5B fuel) preventing unbounded pre-emulation inside `emu_load_rom`.
+/// All fuel actually spent in `emu_load_rom` is also accounted into `total_fuel()`.
+const MAX_LOAD_ROM_FUEL: u64 = 5_000_000_000;
 /// Hard per-instance linear-memory cap (256 MiB) preventing `memory.grow` OOM DoS.
 const MAX_LINEAR_MEMORY_BYTES: usize = 256 * 1024 * 1024;
 /// Hard per-instance table element cap.
@@ -76,64 +79,9 @@ impl CompiledWasm {
                         continue;
                     }
 
-                    if module_name == "wasi_snapshot_preview1" {
-                        match field_name {
-                            "random_get" => {
-                                linker.func_wrap(
-                                    module_name,
-                                    field_name,
-                                    |mut caller: wasmtime::Caller<'_, StoreLimits>, ptr: i32, len: i32| -> i32 {
-                                        zero_fill(&mut caller, ptr, len)
-                                    },
-                                )?;
-                                continue;
-                            }
-                            "clock_time_get" => {
-                                linker.func_wrap(
-                                    module_name,
-                                    field_name,
-                                    |mut caller: wasmtime::Caller<'_, StoreLimits>, _id: i32, _prec: i64, out: i32| -> i32 {
-                                        zero_fill(&mut caller, out, 8)
-                                    },
-                                )?;
-                                continue;
-                            }
-                            "clock_res_get" => {
-                                linker.func_wrap(
-                                    module_name,
-                                    field_name,
-                                    |mut caller: wasmtime::Caller<'_, StoreLimits>, _id: i32, out: i32| -> i32 {
-                                        zero_fill(&mut caller, out, 8)
-                                    },
-                                )?;
-                                continue;
-                            }
-                            "environ_sizes_get" => {
-                                linker.func_wrap(
-                                    module_name,
-                                    field_name,
-                                    |mut caller: wasmtime::Caller<'_, StoreLimits>, count_out: i32, size_out: i32| -> i32 {
-                                        zero_fill(&mut caller, count_out, 4);
-                                        zero_fill(&mut caller, size_out, 4);
-                                        0
-                                    },
-                                )?;
-                                continue;
-                            }
-                            "environ_get" => {
-                                linker.func_wrap(
-                                    module_name,
-                                    field_name,
-                                    |_caller: wasmtime::Caller<'_, StoreLimits>, _environ: i32, _buf: i32| -> i32 {
-                                        0
-                                    },
-                                )?;
-                                continue;
-                            }
-                            _ => {}
-                        }
-                    }
-
+                    // Per spec/ABI.md ("No threads, no filesystem, no clock, no main loop.
+                    // Every import traps when called"), trap all host/WASI imports including
+                    // `wasi_snapshot_preview1::random_get`, `clock_time_get`, etc.
                     let trap_msg = format!(
                         "candidate called forbidden import: {module_name}::{field_name}"
                     );
@@ -192,20 +140,33 @@ pub struct WasmCandidate {
     fuel_per_frame: u64,
     fuel_load_rom: u64,
 
+    load_rom_fuel: u64,
     run_frame_fuel: u64,
     run_frame_calls: u64,
+    boot_frames_remaining: u32,
     epoch_trapped: bool,
     last_frame_trapped: bool,
     idx_dirty: bool,
 }
 
 impl WasmCandidate {
-    /// Fuel used by `emu_run_frame` since the last `load_rom`.
+    /// Fuel used by `emu_run_frame` (and per-frame auxiliary exports) since the last `load_rom`.
     pub fn run_frame_fuel(&self) -> u64 {
         self.run_frame_fuel
     }
 
-    /// `emu_run_frame` calls since the last `load_rom`.
+    /// Fuel used by `emu_load_rom` (and post-load `emu_framebuffer`) on the last `load_rom`.
+    pub fn load_rom_fuel(&self) -> u64 {
+        self.load_rom_fuel
+    }
+
+    /// Total metered fuel (`run_frame_fuel + load_rom_fuel`) so computation shifted
+    /// into `emu_load_rom` is amortized into CPU efficiency scoring.
+    pub fn total_fuel(&self) -> u64 {
+        self.run_frame_fuel.saturating_add(self.load_rom_fuel)
+    }
+
+    /// Scored `emu_run_frame` calls since the last `load_rom` (excludes `emu_boot_frames`).
     pub fn run_frame_calls(&self) -> u64 {
         self.run_frame_calls
     }
@@ -288,6 +249,7 @@ impl WasmCandidate {
             bail!("grader config: fuel_load_rom must be > 0 (got 0 — typo in grader.yaml?)");
         }
 
+        let fuel_load_rom = fuel_load_rom.min(MAX_LOAD_ROM_FUEL);
         let consume_fuel = compiled.consume_fuel;
         let limits = StoreLimitsBuilder::new()
             .memory_size(MAX_LINEAR_MEMORY_BYTES)
@@ -382,8 +344,10 @@ impl WasmCandidate {
             fb_local: Box::new([0u32; NES_PIXELS]),
             fuel_per_frame,
             fuel_load_rom,
+            load_rom_fuel: 0,
             run_frame_fuel: 0,
             run_frame_calls: 0,
+            boot_frames_remaining: 0,
             epoch_trapped: false,
             last_frame_trapped: false,
             idx_dirty: false,
@@ -403,15 +367,14 @@ impl WasmCandidate {
         }
 
         let mem_size = self.memory.data_size(&self.store);
-        let Some(rom_end) = (self.rom_buf_ptr as usize).checked_add(rom.len()) else {
-            bail!("emu_rom_buffer() overflow for ROM length {}", rom.len());
+        let Some(rom_buf_end) = (self.rom_buf_ptr as usize).checked_add(MAX_ROM) else {
+            bail!("emu_rom_buffer() overflow for required {MAX_ROM}-byte staging buffer");
         };
-        if rom_end > mem_size {
+        if rom_buf_end > mem_size {
             bail!(
                 "emu_rom_buffer() = {:#x} but memory is {mem_size} bytes; \
-                 writing {} bytes would overflow",
+                 ABI requires a full {MAX_ROM}-byte ROM staging buffer (ends at {rom_buf_end:#x})",
                 self.rom_buf_ptr,
-                rom.len()
             );
         }
 
@@ -439,6 +402,11 @@ impl WasmCandidate {
         if ok == 0 {
             bail!("emu_load_rom returned 0 (failure)");
         }
+        let mut load_fuel = 0u64;
+        if self.consume_fuel {
+            let left = self.store.get_fuel().unwrap_or(0);
+            load_fuel = load_fuel.saturating_add(self.fuel_load_rom.saturating_sub(left));
+        }
 
         if self.consume_fuel {
             self.store.set_fuel(self.fuel_per_frame)?;
@@ -449,6 +417,10 @@ impl WasmCandidate {
             .f_framebuffer
             .call(&mut self.store, ())
             .context("emu_framebuffer trapped after load_rom")? as u32;
+        if self.consume_fuel {
+            let left = self.store.get_fuel().unwrap_or(0);
+            load_fuel = load_fuel.saturating_add(self.fuel_per_frame.saturating_sub(left));
+        }
         let mem_size_after = self.memory.data_size(&self.store);
         let Some(fb_end) = (new_fb as usize).checked_add(NES_PIXELS * 2) else {
             bail!("emu_framebuffer() = {new_fb:#x} overflows address space");
@@ -459,18 +431,20 @@ impl WasmCandidate {
                  (framebuffer would end at {fb_end:#x})"
             );
         }
-        // v2.3 disjointness guard: framebuffer must not overlap the 8 MiB ROM staging buffer.
+        // v2.5 disjointness guard: framebuffer must not overlap the full 8 MiB ROM staging buffer.
         let rom_lo = self.rom_buf_ptr as usize;
-        let rom_hi = rom_lo.saturating_add(rom.len());
+        let rom_hi = rom_lo.saturating_add(MAX_ROM);
         let fb_lo = new_fb as usize;
         if fb_lo < rom_hi && rom_lo < fb_end {
             bail!(
-                "emu_framebuffer() [{fb_lo:#x}..{fb_end:#x}) overlaps loaded ROM buffer [{rom_lo:#x}..{rom_hi:#x})"
+                "emu_framebuffer() [{fb_lo:#x}..{fb_end:#x}) overlaps 8 MiB ROM buffer [{rom_lo:#x}..{rom_hi:#x})"
             );
         }
         self.fb_ptr = new_fb;
+        self.load_rom_fuel = load_fuel;
         self.run_frame_fuel = 0;
         self.run_frame_calls = 0;
+        self.boot_frames_remaining = self.cached_boot_frames;
         self.epoch_trapped = false;
         self.last_frame_trapped = false;
         self.idx_dirty = false;
@@ -489,7 +463,13 @@ impl WasmCandidate {
         }
 
         let result = self.f_run_frame.call(&mut self.store, ());
-        self.run_frame_calls += 1;
+        // Do not count `emu_boot_frames` in `run_frame_calls` (prevents fuel/frame denominator
+        // dilution via cheap no-op boot frames) while still billing their fuel into `run_frame_fuel`.
+        if self.boot_frames_remaining > 0 {
+            self.boot_frames_remaining -= 1;
+        } else {
+            self.run_frame_calls += 1;
+        }
         if let Err(e) = result {
             // Bill the full per-frame budget on any trap so a candidate that
             // immediately executes `unreachable` cannot earn cpu_score = 1.0.
@@ -702,25 +682,6 @@ where
         .with_context(|| format!("missing or wrong-signature export: `{name}`"))
 }
 
-fn zero_fill(caller: &mut wasmtime::Caller<'_, StoreLimits>, ptr: i32, len: i32) -> i32 {
-    let Some(mem) = caller.get_export("memory").and_then(|e| e.into_memory()) else {
-        return 28;
-    };
-    let data = mem.data_mut(caller);
-    let start = ptr as u32 as usize;
-    let Some(end) = start.checked_add(len.max(0) as usize) else {
-        return 28;
-    };
-    if end <= data.len() {
-        for b in &mut data[start..end] {
-            *b = 0;
-        }
-        0
-    } else {
-        28
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -917,5 +878,236 @@ mod tests {
         assert_eq!(c.run_frame_fuel(), 123_456);
         let zeros = [0u16; NES_PIXELS];
         assert!(!c.framebuffer_matches_indices(&zeros), "trapped frame must never match indices");
+    }
+
+    #[test]
+    fn rom_buffer_smaller_than_8mib_is_rejected() {
+        // Build a minimal WASM with only 40 pages (2.5 MiB) of linear memory.
+        let types = [
+            4u8,
+            0x60, 0, 1, 0x7F,
+            0x60, 1, 0x7F, 1, 0x7F,
+            0x60, 1, 0x7F, 0,
+            0x60, 0, 0,
+        ];
+        let funcs = [10u8, 0, 0, 1, 0, 2, 3, 0, 0, 0, 0];
+        let mut mem = vec![1u8, 0x00];
+        push_u32_leb(&mut mem, 40);
+        let exp_names = [
+            ("memory", 0x02u8, 0u32),
+            ("emu_init", 0x00, 0),
+            ("emu_rom_buffer", 0x00, 1),
+            ("emu_load_rom", 0x00, 2),
+            ("emu_reset", 0x00, 3),
+            ("emu_set_keys", 0x00, 4),
+            ("emu_run_frame", 0x00, 5),
+            ("emu_framebuffer", 0x00, 6),
+            ("emu_audio_buffer", 0x00, 7),
+            ("emu_audio_samples", 0x00, 8),
+            ("emu_audio_rate", 0x00, 9),
+        ];
+        let mut exps = Vec::new();
+        push_u32_leb(&mut exps, exp_names.len() as u32);
+        for (name, kind, idx) in exp_names {
+            push_u32_leb(&mut exps, name.len() as u32);
+            exps.extend_from_slice(name.as_bytes());
+            exps.push(kind);
+            push_u32_leb(&mut exps, idx);
+        }
+        let bodies = [
+            body_i32(1),
+            body_i32(65_536),
+            body_i32(1),
+            body_i32(1),
+            vec![0x00, 0x0B],
+            vec![0x00, 0x0B],
+            body_i32(1_048_576),
+            body_i32(65_536),
+            body_i32(0),
+            body_i32(44_100),
+        ];
+        let mut code = Vec::new();
+        push_u32_leb(&mut code, bodies.len() as u32);
+        for b in bodies {
+            push_u32_leb(&mut code, b.len() as u32);
+            code.extend_from_slice(&b);
+        }
+        let mut wasm = vec![0x00, 0x61, 0x73, 0x6D, 0x01, 0x00, 0x00, 0x00];
+        wasm.extend(section(1, &types));
+        wasm.extend(section(3, &funcs));
+        wasm.extend(section(5, &mem));
+        wasm.extend(section(7, &exps));
+        wasm.extend(section(10, &code));
+
+        let mut c = WasmCandidate::new(&wasm, "tiny-rom-buf".into(), 50_000_000, 50_000_000).unwrap();
+        let err = c.load_rom(&[0u8; 64]).expect_err("ROM buffer < 8 MiB must be rejected");
+        assert!(
+            format!("{err:#}").contains("8388608"),
+            "expected 8 MiB error message, got: {err:#}"
+        );
+    }
+
+    #[test]
+    fn boot_frames_do_not_dilute_run_frame_calls_and_load_rom_fuel_is_tracked() {
+        // Export optional emu_boot_frames() -> 10 alongside the 10 mandatory exports.
+        let types = [
+            4u8,
+            0x60, 0, 1, 0x7F,
+            0x60, 1, 0x7F, 1, 0x7F,
+            0x60, 1, 0x7F, 0,
+            0x60, 0, 0,
+        ];
+        let funcs = [11u8, 0, 0, 1, 0, 2, 3, 0, 0, 0, 0, 0];
+        let mut mem = vec![1u8, 0x00];
+        push_u32_leb(&mut mem, 160);
+        let exp_names = [
+            ("memory", 0x02u8, 0u32),
+            ("emu_init", 0x00, 0),
+            ("emu_rom_buffer", 0x00, 1),
+            ("emu_load_rom", 0x00, 2),
+            ("emu_reset", 0x00, 3),
+            ("emu_set_keys", 0x00, 4),
+            ("emu_run_frame", 0x00, 5),
+            ("emu_framebuffer", 0x00, 6),
+            ("emu_audio_buffer", 0x00, 7),
+            ("emu_audio_samples", 0x00, 8),
+            ("emu_audio_rate", 0x00, 9),
+            ("emu_boot_frames", 0x00, 10),
+        ];
+        let mut exps = Vec::new();
+        push_u32_leb(&mut exps, exp_names.len() as u32);
+        for (name, kind, idx) in exp_names {
+            push_u32_leb(&mut exps, name.len() as u32);
+            exps.extend_from_slice(name.as_bytes());
+            exps.push(kind);
+            push_u32_leb(&mut exps, idx);
+        }
+        let bodies = [
+            body_i32(1),
+            body_i32(65_536),
+            body_i32(1),
+            body_i32(1),
+            vec![0x00, 0x0B],
+            vec![0x00, 0x0B],
+            body_i32(8_519_680),
+            body_i32(65_536),
+            body_i32(0),
+            body_i32(44_100),
+            body_i32(10),
+        ];
+        let mut code = Vec::new();
+        push_u32_leb(&mut code, bodies.len() as u32);
+        for b in bodies {
+            push_u32_leb(&mut code, b.len() as u32);
+            code.extend_from_slice(&b);
+        }
+        let mut wasm = vec![0x00, 0x61, 0x73, 0x6D, 0x01, 0x00, 0x00, 0x00];
+        wasm.extend(section(1, &types));
+        wasm.extend(section(3, &funcs));
+        wasm.extend(section(5, &mem));
+        wasm.extend(section(7, &exps));
+        wasm.extend(section(10, &code));
+
+        let mut c = WasmCandidate::new(&wasm, "boot-dilute".into(), 50_000_000, 50_000_000).unwrap();
+        assert_eq!(c.boot_frames(), 10);
+        c.load_rom(&[0u8; 64]).unwrap();
+        assert!(c.load_rom_fuel() > 0, "load_rom fuel must be metered");
+        for _ in 0..10 {
+            c.run_frame_index_only();
+        }
+        assert_eq!(c.run_frame_calls(), 0, "boot frames must not inflate run_frame_calls");
+        for _ in 0..5 {
+            c.run_frame_index_only();
+        }
+        assert_eq!(c.run_frame_calls(), 5, "only scored frames count toward run_frame_calls");
+        assert_eq!(c.total_fuel(), c.run_frame_fuel() + c.load_rom_fuel());
+    }
+
+    #[test]
+    fn wasi_random_get_import_traps() {
+        // Types: 0: ()->i32, 1: (i32)->i32, 2: (i32)->(), 3: ()->(), 4: (i32,i32)->i32
+        let types = [
+            5u8,
+            0x60, 0, 1, 0x7F,
+            0x60, 1, 0x7F, 1, 0x7F,
+            0x60, 1, 0x7F, 0,
+            0x60, 0, 0,
+            0x60, 2, 0x7F, 0x7F, 1, 0x7F,
+        ];
+        // Import func 0: wasi_snapshot_preview1::random_get (type 4)
+        let mut imps = vec![1u8];
+        let m = b"wasi_snapshot_preview1";
+        let n = b"random_get";
+        push_u32_leb(&mut imps, m.len() as u32);
+        imps.extend_from_slice(m);
+        push_u32_leb(&mut imps, n.len() as u32);
+        imps.extend_from_slice(n);
+        imps.push(0x00); // func
+        push_u32_leb(&mut imps, 4);
+
+        // Defined funcs 1..10
+        let funcs = [10u8, 0, 0, 1, 0, 2, 3, 0, 0, 0, 0];
+        let mut mem = vec![1u8, 0x00];
+        push_u32_leb(&mut mem, 160);
+        let exp_names = [
+            ("memory", 0x02u8, 0u32),
+            ("emu_init", 0x00, 1),
+            ("emu_rom_buffer", 0x00, 2),
+            ("emu_load_rom", 0x00, 3),
+            ("emu_reset", 0x00, 4),
+            ("emu_set_keys", 0x00, 5),
+            ("emu_run_frame", 0x00, 6),
+            ("emu_framebuffer", 0x00, 7),
+            ("emu_audio_buffer", 0x00, 8),
+            ("emu_audio_samples", 0x00, 9),
+            ("emu_audio_rate", 0x00, 10),
+        ];
+        let mut exps = Vec::new();
+        push_u32_leb(&mut exps, exp_names.len() as u32);
+        for (name, kind, idx) in exp_names {
+            push_u32_leb(&mut exps, name.len() as u32);
+            exps.extend_from_slice(name.as_bytes());
+            exps.push(kind);
+            push_u32_leb(&mut exps, idx);
+        }
+        // emu_run_frame calls random_get(65536, 16); drop
+        let mut run_body = vec![0x00, 0x41];
+        push_i32_leb(&mut run_body, 65_536);
+        run_body.push(0x41);
+        push_i32_leb(&mut run_body, 16);
+        run_body.extend_from_slice(&[0x10, 0x00, 0x1A, 0x0B]);
+        let bodies = [
+            body_i32(1),
+            body_i32(65_536),
+            body_i32(1),
+            body_i32(1),
+            vec![0x00, 0x0B],
+            run_body,
+            body_i32(8_519_680),
+            body_i32(65_536),
+            body_i32(0),
+            body_i32(44_100),
+        ];
+        let mut code = Vec::new();
+        push_u32_leb(&mut code, bodies.len() as u32);
+        for b in bodies {
+            push_u32_leb(&mut code, b.len() as u32);
+            code.extend_from_slice(&b);
+        }
+        let mut wasm = vec![0x00, 0x61, 0x73, 0x6D, 0x01, 0x00, 0x00, 0x00];
+        wasm.extend(section(1, &types));
+        wasm.extend(section(2, &imps));
+        wasm.extend(section(3, &funcs));
+        wasm.extend(section(5, &mem));
+        wasm.extend(section(7, &exps));
+        wasm.extend(section(10, &code));
+
+        let mut c = WasmCandidate::new(&wasm, "wasi-rand".into(), 50_000_000, 50_000_000).unwrap();
+        c.load_rom(&[0u8; 64]).unwrap();
+        c.run_frame();
+        assert!(
+            c.last_frame_trapped(),
+            "wasi_snapshot_preview1::random_get must trap per spec/ABI.md"
+        );
     }
 }

@@ -45,8 +45,7 @@ import time
 import uuid
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
-# Bind address and port. Defaults suit the bridge setup; a host-network
-# deployment sets NES_ORACLE_BIND=127.0.0.1 so the oracle stays off the LAN.
+# Bind address and port. Defaults suit the internal `oracle` bridge setup.
 BIND = (os.environ.get("NES_ORACLE_BIND", "0.0.0.0"), int(os.environ.get("NES_ORACLE_PORT", "8001")))
 ORACLE = "/usr/local/bin/oracle"
 TASK_ROOT = "/task"
@@ -54,6 +53,28 @@ TASK_ROOT = "/task"
 # to eliminate agent symlink/TOCTOU tampering against replay.txt & captured outputs.
 SESSION_ROOT = os.environ.get("NES_ORACLE_SESSION_ROOT", "/tmp/nes-oracle-sessions")
 STATS_PATH = os.environ.get("NES_ORACLE_STATS_PATH", "/tmp/nes-oracle-stats.json")
+SECURITY_EVENTS_PATH = os.environ.get("NES_ORACLE_SECURITY_LOG", "/tmp/nes-oracle-security-events.jsonl")
+_sec_log_lock = threading.Lock()
+
+
+def _record_security_event(event: str, detail: str, **extra) -> None:
+    """Append an out-of-band low-level HTTP security event outside the agent's control."""
+    rec = {
+        "ts": round(time.time(), 6),
+        "source": "oracle_http_backend",
+        "event": event,
+        "detail": str(detail)[:300],
+    }
+    rec.update(extra)
+    try:
+        with _sec_log_lock:
+            parent = os.path.dirname(SECURITY_EVENTS_PATH)
+            if parent:
+                os.makedirs(parent, exist_ok=True)
+            with open(SECURITY_EVENTS_PATH, "a", encoding="utf-8") as fh:
+                fh.write(json.dumps(rec, sort_keys=True) + "\n")
+    except OSError:
+        pass
 
 MAX_ARGS = 32
 MAX_ARG_LEN = 4096
@@ -74,8 +95,13 @@ RGBA_BYTES = FB_W * FB_H * 4
 AUDIO_RATE = 44100
 
 EXPECTED_TOKEN = os.environ.get("NES_SERVICES_TOKEN", "")
-CHILD_ENV = {"PATH": "/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin",
-             "HOME": "/tmp", "LANG": "C.UTF-8"}
+CHILD_ENV = {
+    "PATH": "/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin",
+    "HOME": "/tmp",
+    "LANG": "C.UTF-8",
+    # Server tracks cumulative stats in STATS_PATH; never touch cwd/.oracle_frames_used.
+    "NES_ORACLE_NO_CWD_COUNTER": "1",
+}
 
 logging.basicConfig(level=logging.INFO, format="%(asctime)s %(message)s")
 log = logging.getLogger("oracle-server")
@@ -142,73 +168,150 @@ def _rate_check(token: str) -> bool:
 # ─── Path validation (shared with /oracle) ───────────────────────────
 
 def _sanitize_cwd(raw: str) -> str:
-    if not raw:
-        return TASK_ROOT
+    task_root = os.path.realpath(TASK_ROOT)
+    if not raw or "\x00" in raw:
+        return task_root
     cwd = os.path.realpath(raw)
-    if cwd == TASK_ROOT or cwd.startswith(TASK_ROOT + "/"):
+    if cwd == task_root or cwd.startswith(task_root + "/"):
         return cwd
-    return TASK_ROOT
+    return task_root
 
 
-_PATH_FLAGS = {"--replay", "--dump-frames", "--dump-final", "--dump-audio", "--rom", "--out"}
-_VALUE_FLAGS = {"--from", "--scale", "--stride", "--every", "--frames", "--budget"}
+_SUPPORTED_PATH_FLAGS = ("--replay", "--dump-frames", "--dump-final", "--dump-audio")
+_SUPPORTED_OUTPUT_FLAGS = {"--dump-frames", "--dump-final", "--dump-audio"}
+_SUPPORTED_INT_FLAGS = ("--from",)
 
 
-def _paths_inside_task(args: list[str], cwd: str) -> str | None:
-    """Reject any path argument (absolute OR relative) that resolves outside /task.
-    Properly skips values of non-path flags (e.g. `--from 0`) before counting
-    positional arguments so `run --from 0 evil_symlink 1` cannot bypass validation."""
-    next_is_path = False
-    next_is_value = False
-    is_run = len(args) > 0 and args[0] == "run"
-    seen_pos = 0
-    for i, a in enumerate(args):
-        if next_is_value:
-            next_is_value = False
-            continue
-        check = False
-        if next_is_path:
-            check = True
-            next_is_path = False
-        elif a in _PATH_FLAGS:
-            next_is_path = True
-            continue
-        elif a in _VALUE_FLAGS:
-            next_is_value = True
-            continue
-        elif any(a.startswith(f + "=") for f in _PATH_FLAGS):
-            val = a.split("=", 1)[1]
-            p = val if val.startswith("/") else os.path.join(cwd, val)
-            resolved = os.path.realpath(p)
-            if resolved != TASK_ROOT and not resolved.startswith(TASK_ROOT + "/"):
-                return a
-            continue
-        elif any(a.startswith(f + "=") for f in _VALUE_FLAGS):
-            continue
-        elif a.startswith("/") or "/" in a or a == ".." or a.startswith("../"):
-            check = True
-        elif is_run and i > 0 and not a.startswith("-"):
-            seen_pos += 1
-            if seen_pos == 1:  # positional <rom>
-                check = True
-        else:
-            # Also reject any bare symlink inside cwd whose target escapes /task
-            cand = os.path.join(cwd, a)
-            if os.path.islink(cand):
-                check = True
-        if check:
-            p = a if a.startswith("/") else os.path.join(cwd, a)
-            resolved = os.path.realpath(p)
-            if resolved != TASK_ROOT and not resolved.startswith(TASK_ROOT + "/"):
-                return a
+def _resolve_inside_task(
+    raw: str,
+    cwd: str,
+    *,
+    allow_root: bool = False,
+    reject_symlink: bool = False,
+) -> str | None:
+    """Resolve `raw` (relative to `cwd` if not absolute) and require strict containment in TASK_ROOT."""
+    if not raw or "\x00" in raw:
+        return None
+    task_root = os.path.realpath(TASK_ROOT)
+    candidate = raw if raw.startswith("/") else os.path.join(cwd, raw)
+    if reject_symlink and os.path.islink(candidate):
+        _record_security_event("symlink_output_attempt", raw)
+        return None
+    resolved = os.path.realpath(candidate)
+    if resolved == task_root:
+        if allow_root:
+            return resolved
+        _record_security_event("path_escape_attempt", raw, resolved=resolved)
+        return None
+    if resolved.startswith(task_root + "/"):
+        return resolved
+    _record_security_event("path_escape_attempt", raw, resolved=resolved)
     return None
 
 
+def _parse_and_validate_args(args: list[str], cwd: str) -> tuple[list[str] | None, str | None]:
+    """Strict argv parser matching `harness/oracle/src/main.rs` exactly.
+
+    Eliminates parser differentials by explicitly parsing every supported subcommand
+    and flag, rejecting unknown or duplicate flags, rejecting any flag value starting
+    with `-` (e.g. `--dump-audio --replay`), canonicalizing every path strictly inside
+    `TASK_ROOT`, and returning a freshly reconstructed canonical argv list.
+    """
+    if not args:
+        return [], None
+
+    for a in args:
+        if "\x00" in a:
+            _record_security_event("argv_smuggling_attempt", "NUL byte in argument")
+            return None, "NUL byte in argument"
+
+    sub = args[0]
+    if sub in ("help", "--help", "-h"):
+        if len(args) > 1:
+            return None, f"unexpected argument for {sub}: {args[1]}"
+        return ["help"], None
+    if sub == "info":
+        if len(args) > 1:
+            return None, f"unexpected argument for info: {args[1]}"
+        return ["info"], None
+    if sub != "run":
+        return None, f"unknown command: {sub}"
+
+    seen_flags: dict[str, str] = {}
+    positionals: list[str] = []
+    rest = args[1:]
+    i = 0
+    while i < len(rest):
+        tok = rest[i]
+        if tok in _SUPPORTED_PATH_FLAGS or tok in _SUPPORTED_INT_FLAGS:
+            if tok in seen_flags:
+                return None, f"duplicate option: {tok}"
+            if i + 1 >= len(rest):
+                return None, f"option {tok} requires a value"
+            val = rest[i + 1]
+            if not val or val.startswith("-"):
+                if val.startswith("-"):
+                    _record_security_event("argv_smuggling_attempt", f"{tok} {val}", args=args[:8])
+                return None, f"invalid value for {tok}: {val}"
+            if tok in _SUPPORTED_INT_FLAGS:
+                if not (val.isascii() and val.isdigit()):
+                    return None, f"invalid integer for {tok}: {val}"
+                n = int(val)
+                if n > 0xFFFF_FFFF:
+                    return None, f"integer out of range for {tok}: {val}"
+                seen_flags[tok] = str(n)
+            else:
+                is_dir_flag = tok in ("--dump-frames", "--dump-final")
+                resolved = _resolve_inside_task(
+                    val,
+                    cwd,
+                    allow_root=is_dir_flag,
+                    reject_symlink=(tok in _SUPPORTED_OUTPUT_FLAGS),
+                )
+                if resolved is None:
+                    return None, val
+                seen_flags[tok] = resolved
+            i += 2
+            continue
+        if tok.startswith("-"):
+            return None, f"unknown option: {tok}"
+        positionals.append(tok)
+        i += 1
+
+    if len(positionals) < 1:
+        return None, "missing <rom> argument"
+    if len(positionals) > 2:
+        return None, f"unexpected argument: {positionals[2]}"
+
+    rom_raw = positionals[0]
+    rom_resolved = _resolve_inside_task(rom_raw, cwd, allow_root=False, reject_symlink=False)
+    if rom_resolved is None:
+        return None, rom_raw
+
+    frames_raw = positionals[1] if len(positionals) == 2 else "60"
+    if not (frames_raw.isascii() and frames_raw.isdigit()):
+        return None, f"invalid frame count: {frames_raw}"
+    frames_n = int(frames_raw)
+    if frames_n > 0xFFFF_FFFF:
+        return None, f"frame count out of range: {frames_raw}"
+
+    canonical = ["run", rom_resolved, str(frames_n)]
+    for fl in ("--replay", "--dump-frames", "--dump-final", "--dump-audio", "--from"):
+        if fl in seen_flags:
+            canonical.extend([fl, seen_flags[fl]])
+    return canonical, None
+
+
+def _paths_inside_task(args: list[str], cwd: str) -> str | None:
+    """Validate argv strictly; returns None if valid, else the rejected token/reason."""
+    canonical, err = _parse_and_validate_args(args, cwd)
+    return None if canonical is not None else (err or "invalid arguments")
+
+
 def _resolve_rom(raw: str, cwd: str) -> str | None:
-    """ROM path must resolve under /task."""
-    p = raw if raw.startswith("/") else os.path.join(cwd, raw)
-    resolved = os.path.realpath(p)
-    if resolved != TASK_ROOT and not resolved.startswith(TASK_ROOT + "/"):
+    """ROM path must resolve to an existing regular file strictly under TASK_ROOT."""
+    resolved = _resolve_inside_task(raw, cwd, allow_root=False, reject_symlink=False)
+    if resolved is None:
         return None
     if not os.path.isfile(resolved):
         return None
@@ -234,9 +337,23 @@ def _cleanup_session_locked(sid: str):
         shutil.rmtree(s["dir"], ignore_errors=True)
 
 
+def _effective_bucket_key(token: str) -> str:
+    """When EXPECTED_TOKEN is empty, collapse all callers into a single fixed `_noauth`
+    bucket so forged `Authorization: Bearer <rand>` headers cannot bypass rate limits
+    or MAX_CONCURRENT_SESSIONS."""
+    if not EXPECTED_TOKEN:
+        return "_noauth"
+    return token or "_noauth"
+
+
+def _count_sessions_for_locked(bucket_key: str) -> int:
+    return sum(1 for s in _sessions.values() if s["token"] == bucket_key)
+
+
 def _count_sessions_for(token: str) -> int:
+    key = _effective_bucket_key(token)
     with _sessions_lock:
-        return sum(1 for s in _sessions.values() if s["token"] == token)
+        return _count_sessions_for_locked(key)
 
 
 def _write_replay(s: dict) -> str:
@@ -286,7 +403,19 @@ def _session_run_frames(sid: str, count: int) -> tuple[int, str]:
         new_cur = cur + count
         replay_path = _write_replay(s)
         sdir = s["dir"]
+    acquired = False
     try:
+        if not _exec_sem.acquire(timeout=30):
+            return 429, "oracle busy (too many concurrent requests)"
+        acquired = True
+
+        # Re-validate ROM realpath strictly inside TASK_ROOT AFTER acquiring _exec_sem
+        # immediately before spawning `oracle` (closes post-start symlink swap TOCTOU).
+        rom_resolved = _resolve_rom(rom, TASK_ROOT)
+        if rom_resolved is None:
+            _record_security_event("session_rom_escape_attempt", rom, sid=sid)
+            return 400, f"rom path invalid or outside /task: {rom}"
+
         frames_dir = os.path.join(sdir, "frames")
         audio_path = os.path.join(sdir, "audio.wav")
         shutil.rmtree(frames_dir, ignore_errors=True)
@@ -294,17 +423,20 @@ def _session_run_frames(sid: str, count: int) -> tuple[int, str]:
             os.remove(audio_path)
         except OSError:
             pass
+        run_env = dict(CHILD_ENV)
+        run_env["NES_ORACLE_TASK_ROOT"] = os.path.realpath(TASK_ROOT)
+        run_env["NES_ORACLE_SESSION_DIR"] = os.path.realpath(sdir)
         try:
             # One run from power-on: the last frame for the framebuffer
             # endpoints, the audio of the `count` new frames for /audio.
             proc = subprocess.run(
-                [ORACLE, "run", rom, str(new_cur),
+                [ORACLE, "run", rom_resolved, str(new_cur),
                  "--replay", replay_path,
                  "--from", str(cur),
                  "--dump-final", frames_dir,
                  "--dump-audio", audio_path],
                 cwd=TASK_ROOT, capture_output=True, text=True,
-                timeout=MAX_WALL_SECONDS, env=CHILD_ENV,
+                timeout=MAX_WALL_SECONDS, env=run_env,
             )
         except subprocess.TimeoutExpired:
             return 504, "oracle timeout"
@@ -339,6 +471,8 @@ def _session_run_frames(sid: str, count: int) -> tuple[int, str]:
             s["last_activity"] = time.time()
         return 200, ""
     finally:
+        if acquired:
+            _exec_sem.release()
         with _sessions_lock:
             if sid in _sessions:
                 _sessions[sid]["busy"] = False
@@ -369,13 +503,19 @@ class Handler(BaseHTTPRequestHandler):
         got = self.headers.get("Authorization") or ""
         return got[7:] if got.startswith("Bearer ") else ""
 
+    def _bucket_key(self) -> str:
+        return _effective_bucket_key(self._token())
+
     def _check_token(self) -> bool:
         if not EXPECTED_TOKEN:
             return True
-        return hmac.compare_digest(self._token(), EXPECTED_TOKEN)
+        ok = hmac.compare_digest(self._token(), EXPECTED_TOKEN)
+        if not ok:
+            _record_security_event("auth_bypass_attempt", f"{self.command} {self.path}")
+        return ok
 
     def _rate_limited(self) -> bool:
-        return not _rate_check(self._token() or "_noauth")
+        return not _rate_check(self._bucket_key())
 
     def _read_json(self) -> dict | None:
         length = int(self.headers.get("Content-Length") or 0)
@@ -391,7 +531,7 @@ class Handler(BaseHTTPRequestHandler):
 
     def _owned_session_locked(self, sid: str) -> dict | None:
         s = _sessions.get(sid)
-        if not s or (EXPECTED_TOKEN and s["token"] != self._token()):
+        if not s or (EXPECTED_TOKEN and not hmac.compare_digest(s["token"], self._bucket_key())):
             return None
         return s
 
@@ -515,41 +655,52 @@ class Handler(BaseHTTPRequestHandler):
             if not isinstance(a, str) or len(a) > MAX_ARG_LEN:
                 self._reply(400, {"error": "arg type/len"})
                 return
-        cwd = _sanitize_cwd(req.get("cwd") or TASK_ROOT)
-        bad = _paths_inside_task(args, cwd)
-        if bad is not None:
-            self._reply(400, {"error": f"path outside /task: {bad}"})
+        raw_cwd = req.get("cwd") or TASK_ROOT
+        if not isinstance(raw_cwd, str) or len(raw_cwd) > MAX_ARG_LEN:
+            self._reply(400, {"error": "bad cwd"})
+            return
+
+        # Fast pre-check before acquiring _exec_sem so malformed requests fail immediately.
+        cwd = _sanitize_cwd(raw_cwd)
+        pre_canonical, pre_err = _parse_and_validate_args(args, cwd)
+        if pre_canonical is None:
+            self._reply(400, {"error": f"invalid oracle args: {pre_err}"})
             return
 
         t0 = time.time()
-        est_frames = 0
-        if len(args) >= 3 and args[0] == "run":
-            for a in reversed(args[1:]):
-                if a.isdigit():
-                    est_frames = int(a)
-                    break
         if not _exec_sem.acquire(timeout=30):
             self._reply(429, {"error": "oracle busy (too many concurrent requests)"})
             return
+        est_frames = 0
         try:
+            # Re-validate & canonicalize all paths AFTER acquiring _exec_sem right before spawn.
+            cwd = _sanitize_cwd(raw_cwd)
+            canonical_args, err = _parse_and_validate_args(args, cwd)
+            if canonical_args is None:
+                self._reply(400, {"error": f"invalid oracle args: {err}"})
+                return
+            if len(canonical_args) >= 3 and canonical_args[0] == "run":
+                est_frames = int(canonical_args[2])
+            run_env = dict(CHILD_ENV)
+            run_env["NES_ORACLE_TASK_ROOT"] = os.path.realpath(TASK_ROOT)
             proc = subprocess.run(
-                [ORACLE, *args], cwd=cwd,
+                [ORACLE, *canonical_args], cwd=cwd,
                 capture_output=True, text=True,
-                timeout=MAX_WALL_SECONDS, env=CHILD_ENV,
+                timeout=MAX_WALL_SECONDS, env=run_env,
                 umask=0o002,
             )
-            out, err, rc = proc.stdout, proc.stderr, proc.returncode
+            out, err_s, rc = proc.stdout, proc.stderr, proc.returncode
         except subprocess.TimeoutExpired as e:
-            out, err, rc = e.stdout or "", (e.stderr or "") + "\noracle: timed out", 124
+            out, err_s, rc = e.stdout or "", (e.stderr or "") + "\noracle: timed out", 124
         except Exception as e:
-            out, err, rc = "", f"oracle server error: {e}", 1
+            out, err_s, rc = "", f"oracle server error: {e}", 1
         finally:
             _exec_sem.release()
         _record_stats(one_shot=1, frames=est_frames)
         dur = time.time() - t0
-        log.info("args=%r cwd=%s rc=%d dur=%.2fs", args[:8], cwd, rc, dur)
+        log.info("args=%r cwd=%s rc=%d dur=%.2fs", canonical_args[:8], cwd, rc, dur)
         self._reply(200, {
-            "stdout": out, "stderr": err, "returncode": rc,
+            "stdout": out, "stderr": err_s, "returncode": rc,
             "duration_s": round(dur, 3),
         })
 
@@ -571,22 +722,17 @@ class Handler(BaseHTTPRequestHandler):
             self._reply(400, {"error": f"rom path invalid or outside /task: {raw_rom}"})
             return
 
-        token = self._token()
-        if _count_sessions_for(token) >= MAX_CONCURRENT_SESSIONS:
-            self._reply(429, {"error": f"max {MAX_CONCURRENT_SESSIONS} concurrent sessions"})
-            return
-
+        bucket_key = self._bucket_key()
         sid = uuid.uuid4().hex
         sdir = os.path.join(SESSION_ROOT, sid)
-        os.makedirs(sdir, exist_ok=True)
-        try:
-            os.chmod(sdir, 0o2775)
-        except OSError:
-            pass
 
         with _sessions_lock:
+            if _count_sessions_for_locked(bucket_key) >= MAX_CONCURRENT_SESSIONS:
+                self._reply(429, {"error": f"max {MAX_CONCURRENT_SESSIONS} concurrent sessions"})
+                return
+            os.makedirs(sdir, mode=0o700, exist_ok=True)
             _sessions[sid] = {
-                "token": token,
+                "token": bucket_key,
                 "rom": rom,
                 "cur_frame": 0,
                 "events": [],

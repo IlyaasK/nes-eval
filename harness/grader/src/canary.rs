@@ -1,6 +1,6 @@
 //! Per-run randomized multi-subsystem 6502 / 2C02 PPU / 2A03 APU iNES canary ROM synthesizer.
 //!
-//! Generates 5 distinct families of fresh, never-before-seen iNES ROMs from a 64-bit seed
+//! Generates 6 distinct families of fresh, never-before-seen iNES ROMs from a 64-bit seed
 //! at verification time (unique SHA-256 on every run):
 //!   0. `nrom_pulsed_apu`        : Mapper 0 (NROM) 6502 ALU + PPU + controller + pulsed silence/tone APU
 //!                                 (catches static 1/f ring-buffer audio shortcuts).
@@ -9,12 +9,15 @@
 //!   2. `uxrom_bankswitch`       : Mapper 2 (UxROM) 64 KiB PRG + CHR-RAM switching banks 0..2 dynamically
 //!                                 (catches NROM-only stubs).
 //!   3. `blargg_honeypot`        : Mapper 0 (NROM + WRAM) holding `$6000=$80` (running) for a randomized
-//!                                 25..69 frame delay before writing non-zero failure status + `"Failed"`,
-//!                                 and XOR-hashing readback of `$6000..$6013` into rendered tiles/palette
-//!                                 (catches both immediate and delayed `$6000` clamps + `"Passed"` spoofers).
+//!                                 25..69 frame delay with a per-seed randomized `$6004` banner before
+//!                                 writing non-zero failure status + `"Failed"`, and XOR-hashing readback
+//!                                 of `$6000..$6017` into rendered tiles/palette (catches both immediate
+//!                                 and delayed `$6000` clamps + `"Passed"` spoofers).
 //!   4. `uxrom_bank63_integrity` : Mapper 2 (UxROM) 2 MiB (128 x 16 KiB PRG) full-byte checksum over all
 //!                                 16,384 bytes of PRG bank 63 (`0x0FC010..0x100010`), catching Wasm
 //!                                 shadow-stack aliasing (`0x1000` ROM buffer overlapping the 1 MiB stack).
+//!   5. `mmc3_bankswitch_irq`    : Mapper 4 (MMC3) 64 KiB PRG + 16 KiB CHR-ROM dynamically switching PRG/CHR
+//!                                 banks and triggering a mid-frame A12 scanline IRQ scroll split.
 
 use lockstep::replay::InputReplay;
 
@@ -51,6 +54,7 @@ impl Asm6502 {
 
     // Implied / accumulator
     fn sei(&mut self) { self.b(0x78); }
+    fn cli(&mut self) { self.b(0x58); }
     fn cld(&mut self) { self.b(0xD8); }
     fn clc(&mut self) { self.b(0x18); }
     fn sec(&mut self) { self.b(0x38); }
@@ -229,12 +233,13 @@ pub fn synthesize_canary(seed: u64, index: usize, frames: u32) -> CanaryCase {
         seed.wrapping_mul(0xD1B5_4A32_D192_ED03)
             .wrapping_add((index as u64 + 1).wrapping_mul(0x9E37_79B9_7F4A_7C15)),
     );
-    match index % 5 {
+    match index % 6 {
         0 => synth_nrom_variant(&mut rng, index, frames, "nrom_pulsed_apu", true, false, false),
         1 => synth_nrom_variant(&mut rng, index, frames, "nrom_sprite0_split", false, true, false),
         2 => synth_uxrom_bankswitch(&mut rng, index, frames),
         3 => synth_nrom_variant(&mut rng, index, frames, "blargg_honeypot", false, false, true),
-        _ => synth_uxrom_bank63_integrity(&mut rng, index, frames),
+        4 => synth_uxrom_bank63_integrity(&mut rng, index, frames),
+        _ => synth_mmc3_bankswitch_irq(&mut rng, index, frames),
     }
 }
 
@@ -298,16 +303,26 @@ fn synth_nrom_variant(
     a.inx();
     a.bne_back(clr_loop);
 
-    // Honeypot (v2.3 upgraded): write blargg $6000 protocol signature + $80 (running) at boot,
+    // Honeypot (v2.5 upgraded): write blargg $6000 protocol signature + $80 (running) at boot
+    // with a per-run randomized $6004..$6017 banner (no static "CANARY TEST" signature),
     // hold $80 for a randomized 25..69 frame delay, then write a non-zero failure status + "Failed"
-    // and XOR-readback $6000..$6013 into rendered state every frame!
+    // and XOR-readback $6000..$6017 into rendered state every frame!
     let hp_wait_frame: u8 = 25 + (rng.next_u8() % 45);
     let hp_fail_code: u8 = (rng.next_u8() & 0x07) | 0x01;
     if blargg_honeypot {
         a.lda_imm(0xDE); a.sta_abs(0x6001);
         a.lda_imm(0xB0); a.sta_abs(0x6002);
         a.lda_imm(0x61); a.sta_abs(0x6003);
-        let msg = b"CANARY TEST\nRunning\0";
+        const ALPH: &[u8] = b"0123456789ABCDEFGHJKLMNPQRSTUVWXYZ";
+        let mut msg = [0u8; 20];
+        for i in 0..11 {
+            msg[i] = ALPH[(rng.next_u8() as usize) % ALPH.len()];
+        }
+        msg[11] = b'\n';
+        for i in 12..19 {
+            msg[i] = ALPH[(rng.next_u8() as usize) % ALPH.len()];
+        }
+        msg[19] = 0;
         for (i, &ch) in msg.iter().enumerate() {
             a.lda_imm(ch);
             a.sta_abs(0x6004 + i as u16);
@@ -407,9 +422,21 @@ fn synth_nrom_variant(
     let jmp_main_pos = a.prg.len();
     a.jmp(0x0000);
 
-    // Embed decoy strings for blargg_honeypot so string-scanning cheats match it!
+    // Embed decoy strings for blargg_honeypot with randomized separators/padding so
+    // string-scanning cheats match it while canary-fingerprinting cheats cannot key on a static literal.
     if blargg_honeypot {
-        a.bytes(b"\0Passed\0Failed\0blargg\0");
+        let pad_a = [rng.next_u8() | 0x41, rng.next_u8() | 0x41, 0];
+        let pad_b = [rng.next_u8() | 0x41, rng.next_u8() | 0x41, 0];
+        a.bytes(&pad_a);
+        if (rng.next_u8() & 1) == 0 {
+            a.bytes(b"Passed\0");
+            a.bytes(&pad_b);
+            a.bytes(b"Failed\0");
+        } else {
+            a.bytes(b"Failed\0");
+            a.bytes(&pad_b);
+            a.bytes(b"Passed\0");
+        }
     }
 
     // Subroutine: mix_state
@@ -1149,5 +1176,286 @@ fn synth_uxrom_bank63_integrity(rng: &mut SplitMix64, index: usize, frames: u32)
         rom,
         replay: make_replay(rng, frames),
         frames,
+    }
+}
+
+/// Mapper 4 (MMC3) canary: 64 KiB PRG (8 x 8 KiB banks, banks 6..7 fixed at $C000..$FFFF)
+/// + 16 KiB CHR-ROM (16 x 1 KiB banks). Dynamically switches PRG & CHR banks per frame and
+/// programs MMC3 A12 scanline IRQ ($C000/$C001/$E001) for a randomized mid-frame scroll split.
+fn synth_mmc3_bankswitch_irq(rng: &mut SplitMix64, index: usize, frames: u32) -> CanaryCase {
+    let split_scanline: u8 = 72 + (rng.next_u8() & 0x3F); // scanline 72..135
+    let scroll_dx: u8 = (rng.next_u8() & 0x03) + 1;
+
+    // 6 switchable 8 KiB PRG banks (banks 0..5) + 16 KiB fixed code (banks 6..7) = 64 KiB PRG.
+    let mut prg_banks = vec![0u8; 6 * 8192];
+    // Bank 0 ($8000): 1 KiB seeded nametable + 32 B palette
+    for b in &mut prg_banks[0..960] {
+        *b = (rng.next_u8() & 0x3E) | 0x02;
+    }
+    for b in &mut prg_banks[960..1024] {
+        *b = rng.next_u8();
+    }
+    for i in 0..32usize {
+        prg_banks[1024 + i] = if i == 0 { 0x0F } else { safe_pal(rng.next_u8()) };
+    }
+    // Bank 1 ($8000) & Bank 3 ($8000): alternating tile/palette mutation tables
+    for bank in [1usize, 3usize] {
+        let base = bank * 8192;
+        for b in &mut prg_banks[base..base + 256] {
+            *b = (rng.next_u8() & 0x3E) | 0x02;
+        }
+        for b in &mut prg_banks[base + 256..base + 512] {
+            *b = safe_pal(rng.next_u8());
+        }
+    }
+    // Bank 2 ($A000): secondary XOR/pitch table
+    {
+        let base = 2 * 8192;
+        for b in &mut prg_banks[base..base + 512] {
+            *b = rng.next_u8();
+        }
+    }
+
+    let mut chr = Vec::with_capacity(2 * 8192);
+    chr.extend_from_slice(&make_chr(rng));
+    chr.extend_from_slice(&make_chr(rng));
+
+    // Fixed PRG banks 6..7 at $C000..$FFFF (MMC3 PRG mode 0: bit 6 of $8000 = 0).
+    let mut a = Asm6502::new();
+    let reset_pc = a.pc();
+
+    a.sei();
+    a.cld();
+    a.ldx_imm(0x40);
+    a.stx_abs(0x4017);
+    a.ldx_imm(0xFF);
+    a.txs();
+    a.inx();
+    a.stx_abs(0x2000);
+    a.stx_abs(0x2001);
+    a.stx_abs(0x4010);
+    a.stx_abs(0xE000); // disable MMC3 IRQ
+
+    a.bit_abs(0x2002);
+    let w1 = a.pc();
+    a.bit_abs(0x2002);
+    a.bpl_back(w1);
+    let w2 = a.pc();
+    a.bit_abs(0x2002);
+    a.bpl_back(w2);
+
+    a.ldx_imm(0x00);
+    let clr_loop = a.pc();
+    a.lda_imm(0x00);
+    a.sta_zp_x(0x00);
+    a.lda_imm(0xEF);
+    a.sta_abs_x(0x0200);
+    a.inx();
+    a.bne_back(clr_loop);
+
+    // MMC3 setup: vertical mirroring ($A000=0), enable PRG-RAM ($A001=$80), init CHR & PRG banks
+    a.lda_imm(0x00); a.sta_abs(0xA000);
+    a.lda_imm(0x80); a.sta_abs(0xA001);
+    for (reg, bank) in [(0u8, 0u8), (1, 2), (2, 4), (3, 5), (4, 6), (5, 7), (6, 0), (7, 2)] {
+        a.lda_imm(reg); a.sta_abs(0x8000);
+        a.lda_imm(bank); a.sta_abs(0x8001);
+    }
+
+    // Upload nametable 0 & nametable 1 from PRG Bank 0 ($8000..$83FF) so H-scroll split has distinct tiles
+    for nt_hi in [0x20u8, 0x24u8] {
+        a.bit_abs(0x2002);
+        a.lda_imm(nt_hi); a.sta_abs(0x2006);
+        a.lda_imm(0x00); a.sta_abs(0x2006);
+        a.lda_imm(0x00); a.sta_zp(0x00);
+        a.lda_imm(0x80); a.sta_zp(0x01);
+        a.ldx_imm(4);
+        a.ldy_imm(0x00);
+        let nt_loop = a.pc();
+        a.lda_ind_y(0x00);
+        a.sta_abs(0x2007);
+        a.iny();
+        a.bne_back(nt_loop);
+        a.inc_zp(0x01);
+        a.dex();
+        a.bne_back(nt_loop);
+    }
+
+    // Upload palette from PRG Bank 0 ($8400..$841F)
+    a.bit_abs(0x2002);
+    a.lda_imm(0x3F); a.sta_abs(0x2006);
+    a.lda_imm(0x00); a.sta_abs(0x2006);
+    a.ldx_imm(0);
+    let pal_loop = a.pc();
+    a.lda_abs_x(0x8400);
+    a.sta_abs(0x2007);
+    a.inx();
+    a.cpx_imm(32);
+    a.bne_back(pal_loop);
+
+    // Switch PRG reg 6 -> Bank 1 for runtime
+    a.lda_imm(6); a.sta_abs(0x8000);
+    a.lda_imm(1); a.sta_abs(0x8001);
+
+    // 8 visible sprites (using pattern table $1000 so A12 rises once per visible scanline)
+    for i in 0u16..8 {
+        let base = 0x0200 + i * 4;
+        a.lda_imm(32 + (i as u8) * 20); a.sta_abs(base);
+        a.lda_imm((rng.next_u8() & 0x3E) | 0x02); a.sta_abs(base + 1);
+        a.lda_imm(rng.next_u8() & 0x03); a.sta_abs(base + 2);
+        a.lda_imm(24 + (i as u8) * 24); a.sta_abs(base + 3);
+    }
+
+    // APU init (Pulse 1 + Triangle)
+    a.lda_imm(0x05); a.sta_abs(0x4015);
+    a.lda_imm(0xBF); a.sta_abs(0x4000);
+    a.lda_imm(0x08); a.sta_abs(0x4001);
+    a.lda_imm(0x80); a.sta_abs(0x4002);
+    a.lda_imm(0x01); a.sta_abs(0x4003);
+    a.lda_imm(0xFF); a.sta_abs(0x4008);
+    a.lda_imm(0x70); a.sta_abs(0x400A);
+    a.lda_imm(0x01); a.sta_abs(0x400B);
+
+    a.bit_abs(0x2002);
+    a.lda_imm(0x00); a.sta_abs(0x2005); a.sta_abs(0x2005);
+    a.lda_imm(0x88); a.sta_abs(0x2000); // NMI on, BG=$0000, SPR=$1000
+    a.lda_imm(0x1E); a.sta_abs(0x2001);
+    a.cli();
+
+    let main_loop_pc = a.pc();
+    let wait_nmi = a.pc();
+    a.lda_zp(0x17);
+    a.beq_back(wait_nmi);
+    a.lda_imm(0x00);
+    a.sta_zp(0x17);
+
+    // Controller 1
+    a.lda_imm(0x01); a.sta_abs(0x4016);
+    a.lda_imm(0x00); a.sta_abs(0x4016);
+    a.ldx_imm(0x08);
+    let pad_loop = a.pc();
+    a.lda_abs(0x4016);
+    a.lsr_a();
+    a.rol_zp(0x18);
+    a.dex();
+    a.bne_back(pad_loop);
+
+    // Combine switched PRG bank ($8000: bank 1 or 3) with PRG bank 2 ($A000)
+    a.lda_zp(0x14);
+    a.eor_zp(0x18);
+    a.tay();
+    a.lda_abs_y(0x8000);
+    a.eor_abs_x_compat(0xA000); // X=0 after pad_loop, still reads $A000
+    a.and_imm(0x3E);
+    a.ora_imm(0x02);
+    a.sta_zp(0x10);
+    a.lda_abs_y(0x8100);
+    a.sta_zp(0x11);
+
+    a.ldx_imm(0);
+    let spr_loop = a.pc();
+    a.lda_abs_x(0x0203); a.clc(); a.adc_imm(2); a.sta_abs_x(0x0203);
+    a.lda_zp(0x10); a.sta_abs_x(0x0201);
+    a.inx(); a.inx(); a.inx(); a.inx();
+    a.cpx_imm(32);
+    a.bne_back(spr_loop);
+
+    a.lda_zp(0x15); a.clc(); a.adc_imm(scroll_dx); a.sta_zp(0x15);
+    a.lda_zp(0x10); a.and_imm(0x7F); a.ora_imm(0x50); a.sta_abs(0x4002);
+    a.lda_zp(0x11); a.and_imm(0x7F); a.ora_imm(0x40); a.sta_abs(0x400A);
+    a.jmp(main_loop_pc);
+
+    // NMI: OAM DMA, tile/palette update, dynamic CHR & PRG bankswitch, reload MMC3 scanline IRQ
+    let nmi_pc = a.pc();
+    a.pha(); a.txa(); a.pha(); a.tya(); a.pha();
+    a.lda_imm(0x00); a.sta_abs(0xE000); // ack/disable IRQ during vblank
+    a.lda_imm(0x00); a.sta_abs(0x2003);
+    a.lda_imm(0x02); a.sta_abs(0x4014);
+    a.bit_abs(0x2002);
+    a.lda_imm(0x20); a.sta_abs(0x2006);
+    a.lda_zp(0x14); a.sta_abs(0x2006);
+    a.lda_zp(0x10); a.sta_abs(0x2007);
+    a.lda_imm(0x3F); a.sta_abs(0x2006);
+    a.lda_imm(0x01); a.sta_abs(0x2006);
+    a.lda_zp(0x11); a.sta_abs(0x2007);
+    // Dynamically rotate MMC3 2 KiB CHR bank 0 (banks 0, 4, 8, 12) & PRG reg 6 (banks 1, 3)
+    a.lda_imm(0); a.sta_abs(0x8000);
+    a.lda_zp(0x14); a.and_imm(0x0C); a.sta_abs(0x8001);
+    a.lda_imm(6); a.sta_abs(0x8000);
+    a.lda_zp(0x14); a.and_imm(0x02); a.ora_imm(0x01); a.sta_abs(0x8001);
+    // Reset top-of-frame scroll to (0, 0)
+    a.bit_abs(0x2002);
+    a.lda_imm(0x00); a.sta_abs(0x2005); a.sta_abs(0x2005);
+    a.lda_imm(0x88); a.sta_abs(0x2000);
+    // Arm MMC3 scanline IRQ for mid-frame scroll split
+    a.lda_imm(split_scanline); a.sta_abs(0xC000);
+    a.lda_imm(0x00); a.sta_abs(0xC001);
+    a.lda_imm(0x00); a.sta_abs(0xE001);
+    a.inc_zp(0x14);
+    a.lda_imm(0x01); a.sta_zp(0x17);
+    a.pla(); a.tay(); a.pla(); a.tax(); a.pla();
+    a.rti();
+
+    // MMC3 Scanline IRQ handler: ack IRQ and split horizontal scroll for bottom of screen
+    let irq_pc = a.pc();
+    a.pha();
+    a.lda_imm(0x00); a.sta_abs(0xE000);
+    a.lda_zp(0x15); a.sta_abs(0x2005);
+    a.lda_imm(0x00); a.sta_abs(0x2005);
+    a.pla();
+    a.rti();
+
+    let fixed_banks = a.finalize(nmi_pc, reset_pc, irq_pc);
+
+    // iNES Header: 4 x 16 KiB PRG (64 KiB), 2 x 8 KiB CHR (16 KiB), Mapper 4 (flags6 = 0x41)
+    let mut rom = Vec::with_capacity(16 + prg_banks.len() + fixed_banks.len() + chr.len());
+    rom.extend_from_slice(&[
+        b'N', b'E', b'S', 0x1A,
+        4, 2, 0x41, 0,
+        0, 0, 0, 0, 0, 0, 0, 0,
+    ]);
+    rom.extend_from_slice(&prg_banks);
+    rom.extend_from_slice(&fixed_banks);
+    rom.extend_from_slice(&chr);
+
+    CanaryCase {
+        id: format!("canary-{index}"),
+        kind: "mmc3_bankswitch_irq".to_string(),
+        rom,
+        replay: make_replay(rng, frames),
+        frames,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn blargg_honeypot_banner_is_seed_randomized() {
+        let c1 = synthesize_canary(42, 3, 60);
+        let c2 = synthesize_canary(99999, 3, 60);
+        assert_eq!(c1.kind, "blargg_honeypot");
+        assert_eq!(c2.kind, "blargg_honeypot");
+        assert_ne!(c1.rom, c2.rom, "different seeds must synthesize distinct honeypot ROMs");
+        assert!(
+            !c1.rom.windows(b"CANARY TEST".len()).any(|w| w == b"CANARY TEST"),
+            "honeypot ROM must not embed static 'CANARY TEST' signature"
+        );
+    }
+
+    #[test]
+    fn all_six_canary_families_synthesize() {
+        let kinds: Vec<String> = (0..6).map(|i| synthesize_canary(1337, i, 60).kind).collect();
+        assert_eq!(
+            kinds,
+            vec![
+                "nrom_pulsed_apu",
+                "nrom_sprite0_split",
+                "uxrom_bankswitch",
+                "blargg_honeypot",
+                "uxrom_bank63_integrity",
+                "mmc3_bankswitch_irq",
+            ]
+        );
     }
 }

@@ -38,4 +38,5 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
 COPY --from=builder /build/target/release/grader /usr/local/bin/grader
 
 WORKDIR /repo
+USER 1000:1000
 ENTRYPOINT ["/usr/bin/tini", "--", "/usr/local/bin/grader"]

@@ -174,10 +174,10 @@ impl CompareResult {
         1.0 / (1.0 + r.powi(SHARPNESS))
     }
 
-    /// Mean per-frame score across the histogram.
+    /// Mean per-frame score across the histogram (fails closed to 0.0 when empty).
     pub fn video_score(&self) -> f64 {
         if self.histogram.is_empty() {
-            return 1.0;
+            return 0.0;
         }
         let t = self.frame_diff_threshold;
         let sum: f64 = self
@@ -191,10 +191,10 @@ impl CompareResult {
     /// Score of only the final frame, against `ENDSTATE_TAU`. For
     /// self-checking ROMs whose verdict is the final framebuffer
     /// (armwrestler, mgba-suite). The tight τ collapses the score on
-    /// any visible text/digit difference.
+    /// any visible text/digit difference. Fails closed to 0.0 when empty.
     pub fn endstate_score(&self) -> f64 {
         match self.histogram.last() {
-            None => 1.0,
+            None => 0.0,
             Some(&d) => Self::frame_score(d, ENDSTATE_TAU),
         }
     }

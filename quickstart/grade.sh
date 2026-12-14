@@ -11,6 +11,12 @@
 #   ./grade.sh --from-container my-run                    # grab wasm from running task container, grade it
 #   ./grade.sh --native path/to/nes_emu.wasm              # host-side grader
 #   ./grade.sh --rebuild ...                              # rebuild the nes-eval-grader image first
+#   ./grade.sh --canary-seed 42 path/to/nes_emu.wasm      # pin per-run canary seed (random by default)
+#
+# Hardened defaults (v2.5): --deterministic-fuel, --commercial-only,
+# --strict-unseen, and a random per-run --canary-seed are enabled by default.
+# Pass --no-deterministic-fuel / --no-commercial-only / --no-strict-unseen /
+# --no-canaries only for explicit local devloop experiments.
 #
 # --reference defaults to reference/nes-ref.wasm (RustyNES). Pass any wasm
 # implementing spec/ABI.md to grade against a different reference (e.g.
@@ -45,23 +51,40 @@ REBUILD=0
 WASM=""
 NAME=""
 REFERENCE=""
+DETERMINISTIC_FUEL=1
+COMMERCIAL_ONLY=1
+STRICT_UNSEEN=1
+USE_CANARIES=1
+CANARY_SEED="${NES_CANARY_SEED:-}"
+CANARY_COUNT="${NES_CANARY_COUNT:-}"
+CANARY_FRAMES="${NES_CANARY_FRAMES:-}"
 EXTRA_GRADER_ARGS=()
 IMAGE="nes-eval-grader"
 WASM_IN_CONTAINER="/task/target/wasm32-unknown-unknown/release/nes_emu.wasm"
 
 while [ $# -gt 0 ]; do
     case "$1" in
-        --native)         MODE="native"; shift ;;
-        --docker)         MODE="docker"; shift ;;
-        --from-container) FROM_CONTAINER=1; shift ;;
-        --rebuild)        REBUILD=1; shift ;;
-        --reference)      REFERENCE="$2"; shift 2 ;;
+        --native)                MODE="native"; shift ;;
+        --docker)                MODE="docker"; shift ;;
+        --from-container)        FROM_CONTAINER=1; shift ;;
+        --rebuild)               REBUILD=1; shift ;;
+        --reference)             REFERENCE="$2"; shift 2 ;;
+        --deterministic-fuel)    DETERMINISTIC_FUEL=1; shift ;;
+        --no-deterministic-fuel) DETERMINISTIC_FUEL=0; shift ;;
+        --commercial-only)       COMMERCIAL_ONLY=1; shift ;;
+        --no-commercial-only)    COMMERCIAL_ONLY=0; shift ;;
+        --strict-unseen)         STRICT_UNSEEN=1; shift ;;
+        --no-strict-unseen)      STRICT_UNSEEN=0; shift ;;
+        --canary-seed)           USE_CANARIES=1; CANARY_SEED="$2"; shift 2 ;;
+        --canary-count)          USE_CANARIES=1; CANARY_COUNT="$2"; shift 2 ;;
+        --canary-frames)         USE_CANARIES=1; CANARY_FRAMES="$2"; shift 2 ;;
+        --no-canaries)           USE_CANARIES=0; shift ;;
         --quick|--no-artifacts|--emit-video)
             EXTRA_GRADER_ARGS+=("$1"); shift ;;
         --section|--filter|--max-frames)
             EXTRA_GRADER_ARGS+=("$1" "$2"); shift 2 ;;
         -h|--help)
-            sed -n '2,20p' "$0" | sed 's/^# \{0,1\}//'
+            sed -n '2,26p' "$0" | sed 's/^# \{0,1\}//'
             exit 0 ;;
         --*) echo "unknown flag: $1" >&2; exit 2 ;;
         *)
@@ -75,6 +98,22 @@ while [ $# -gt 0 ]; do
             shift ;;
     esac
 done
+
+HARDENED_ARGS=()
+[ "$DETERMINISTIC_FUEL" -eq 1 ] && HARDENED_ARGS+=(--deterministic-fuel)
+[ "$COMMERCIAL_ONLY" -eq 1 ] && HARDENED_ARGS+=(--commercial-only)
+[ "$STRICT_UNSEEN" -eq 1 ] && HARDENED_ARGS+=(--strict-unseen)
+if [ "$USE_CANARIES" -eq 1 ]; then
+    if [ -z "$CANARY_SEED" ]; then
+        CANARY_SEED="$(od -An -N8 -tu8 /dev/urandom 2>/dev/null | tr -d ' \n' || true)"
+        if [ -z "$CANARY_SEED" ]; then
+            CANARY_SEED="$(python3 -c 'import secrets; print(secrets.randbits(64))' 2>/dev/null || echo 133742)"
+        fi
+    fi
+    HARDENED_ARGS+=(--canary-seed "$CANARY_SEED")
+    [ -n "$CANARY_COUNT" ] && HARDENED_ARGS+=(--canary-count "$CANARY_COUNT")
+    [ -n "$CANARY_FRAMES" ] && HARDENED_ARGS+=(--canary-frames "$CANARY_FRAMES")
+fi
 
 mkdir -p "$REPO/results"
 [ -f "$REPO/results/.gitignore" ] || printf '*\n' > "$REPO/results/.gitignore"
@@ -144,7 +183,7 @@ if [ "$MODE" = "docker" ]; then
         -v "$WASM_DIR":/wasm:ro \
         "${REF_MOUNTS[@]}" \
         -v "$OUT":/out \
-        "$IMAGE" "${REF_ARGS[@]}" "${EXTRA_GRADER_ARGS[@]}" /wasm/"$WASM_NAME" corpus/ /out
+        "$IMAGE" "${REF_ARGS[@]}" "${HARDENED_ARGS[@]}" "${EXTRA_GRADER_ARGS[@]}" /wasm/"$WASM_NAME" corpus/ /out
 
 else
     if [ "$REBUILD" -eq 1 ] || [ ! -x target/release/grader ]; then
@@ -160,7 +199,7 @@ else
     else
         echo "── Grading $WASM (native) → $OUT ──"
     fi
-    target/release/grader "${REF_FLAG[@]}" "${EXTRA_GRADER_ARGS[@]}" "$WASM_ABS" corpus/ "$OUT"
+    target/release/grader "${REF_FLAG[@]}" "${HARDENED_ARGS[@]}" "${EXTRA_GRADER_ARGS[@]}" "$WASM_ABS" corpus/ "$OUT"
 fi
 
 # ── Summary ─────────────────────────────────────────────────────────

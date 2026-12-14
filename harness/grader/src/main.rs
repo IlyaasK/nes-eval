@@ -182,7 +182,7 @@ fn main() -> Result<()> {
     let mut commercial_only = false;
     let mut strict_unseen = false;
     let mut canary_seed: Option<u64> = None;
-    let mut canary_count: usize = 5;
+    let mut canary_count: usize = 6;
     let mut canary_frames: u32 = 120;
     while let Some(a) = args.next() {
         if a == "--config" {
@@ -1118,7 +1118,7 @@ fn grade_testcase(
 
     let fuel = if need_fuel {
         Some(FrameFuel {
-            cand_fuel: candidate.run_frame_fuel(),
+            cand_fuel: candidate.total_fuel(),
             cand_calls: candidate.run_frame_calls(),
             ref_fuel: ref_meta.ref_run_frame_fuel,
             ref_calls: ref_meta.ref_run_frame_calls,

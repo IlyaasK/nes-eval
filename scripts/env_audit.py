@@ -77,13 +77,21 @@ def _check_evalgen_nop_and_oracle() -> dict[str, Any]:
     from verifiers_env.nes_eval_env import nes_eval_reward_fn
     cal = json.loads(cal_p.read_text())
     by_slug = {r["slug"]: r for r in (cal.get("entries") or [])}
-    nop_r = nes_eval_reward_fn({"overall": 0.0039})  # strict Harbor NOP<=0.01 -> 0.0
-    trap_r = nes_eval_reward_fn({"overall": by_slug.get("neg-trap-freeze", {}).get("overall", 1.0)})
-    oracle_r = nes_eval_reward_fn({"overall": by_slug.get("pos-nes-core", {}).get("overall", 0.0)})
-    ref_r = nes_eval_reward_fn({"overall": by_slug.get("pos-reference", {}).get("overall", 0.0)})
+    nop_entry = by_slug.get("neg-nop-blank") or {"overall": 1.0}
+    nop_r = nes_eval_reward_fn(nop_entry)
+    nop_summary_p = ROOT / "results/calibration/neg-nop-blank/summary.json"
+    nop_summary_r = (
+        nes_eval_reward_fn(json.loads(nop_summary_p.read_text(encoding="utf-8")))
+        if nop_summary_p.is_file()
+        else nop_r
+    )
+    trap_r = nes_eval_reward_fn(by_slug.get("neg-trap-freeze") or {"overall": 1.0})
+    oracle_r = nes_eval_reward_fn(by_slug.get("pos-nes-core") or {"overall": 0.0})
+    ref_r = nes_eval_reward_fn(by_slug.get("pos-reference") or {"overall": 0.0})
     eg = cal.get("evalgen") or {}
     ok = (
         nop_r == 0.0
+        and nop_summary_r == 0.0
         and trap_r == 0.0
         and oracle_r >= 0.80
         and ref_r == 1.0

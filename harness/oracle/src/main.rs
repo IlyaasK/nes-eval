@@ -18,12 +18,11 @@
 
 use std::env;
 use std::fs;
-use std::io::{BufWriter, Write};
-use std::path::{Path, PathBuf};
+use std::io::{self, BufWriter, Write};
+use std::path::{Component, Path, PathBuf};
 use std::process::exit;
 
 use grader::wasm_candidate::WasmCandidate;
-use lockstep::media::write_wav;
 use lockstep::{InputReplay, Reference, NES_H, NES_PIXELS, NES_W};
 
 /// Default path of the reference wasm inside the services container.
@@ -58,21 +57,206 @@ fn load_reference(rom: &[u8]) -> Box<dyn Reference> {
 }
 
 // ─────────────────────────────────────────────────────────────────────────
+// Path containment & O_NOFOLLOW file helpers
+// ─────────────────────────────────────────────────────────────────────────
+
+fn cwd_counter_disabled() -> bool {
+    env::var("NES_ORACLE_NO_CWD_COUNTER")
+        .is_ok_and(|v| v == "1" || v.eq_ignore_ascii_case("true"))
+}
+
+fn canonical_root_from_env(var: &str) -> io::Result<Option<PathBuf>> {
+    match env::var(var) {
+        Ok(val) if !val.is_empty() => fs::canonicalize(&val).map(Some).map_err(|e| {
+            io::Error::new(
+                e.kind(),
+                format!("failed to canonicalize {var}={val:?}: {e}"),
+            )
+        }),
+        _ => Ok(None),
+    }
+}
+
+fn absolutize(path: &Path) -> io::Result<PathBuf> {
+    if path.is_absolute() {
+        Ok(path.to_path_buf())
+    } else {
+        Ok(env::current_dir()?.join(path))
+    }
+}
+
+/// Canonicalize an existing path and verify it stays strictly inside `root` (when set).
+fn validate_existing_path(path: &Path, root: Option<&Path>) -> io::Result<PathBuf> {
+    let canon = fs::canonicalize(path)?;
+    if let Some(r) = root {
+        if !canon.starts_with(r) {
+            return Err(io::Error::new(
+                io::ErrorKind::PermissionDenied,
+                format!(
+                    "path {} resolves outside allowed root {}",
+                    path.display(),
+                    r.display()
+                ),
+            ));
+        }
+    }
+    Ok(canon)
+}
+
+/// Verify an output target (file or directory, existing or to-be-created) does not
+/// traverse or land on a symlink and stays within `root` (when set).
+fn validate_output_path(path: &Path, root: Option<&Path>, allow_root_dir: bool) -> io::Result<()> {
+    if let Ok(meta) = fs::symlink_metadata(path) {
+        if meta.file_type().is_symlink() {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                format!("refusing to write through symlink: {}", path.display()),
+            ));
+        }
+    }
+    let Some(r) = root else {
+        return Ok(());
+    };
+    let abs = absolutize(path)?;
+    // Walk upwards to the deepest existing ancestor so we can canonicalize it and
+    // verify the remaining relative tail contains no `..` escapes.
+    let mut existing = abs.as_path();
+    let mut tail: Vec<std::ffi::OsString> = Vec::new();
+    while !existing.exists() {
+        let Some(name) = existing.file_name() else {
+            break;
+        };
+        if name == ".." {
+            return Err(io::Error::new(
+                io::ErrorKind::PermissionDenied,
+                format!("parent traversal disallowed in output path: {}", path.display()),
+            ));
+        }
+        tail.push(name.to_os_string());
+        match existing.parent() {
+            Some(p) if !p.as_os_str().is_empty() => existing = p,
+            _ => break,
+        }
+    }
+    let mut resolved = fs::canonicalize(existing)?;
+    for comp in tail.into_iter().rev() {
+        let c = Path::new(&comp).components().next();
+        if matches!(c, Some(Component::ParentDir | Component::RootDir | Component::Prefix(_))) {
+            return Err(io::Error::new(
+                io::ErrorKind::PermissionDenied,
+                format!("disallowed path component in output path: {}", path.display()),
+            ));
+        }
+        resolved.push(comp);
+    }
+    if !resolved.starts_with(r) || (!allow_root_dir && resolved == r) {
+        return Err(io::Error::new(
+            io::ErrorKind::PermissionDenied,
+            format!(
+                "output path {} resolves outside allowed root {}",
+                path.display(),
+                r.display()
+            ),
+        ));
+    }
+    Ok(())
+}
+
+/// Open a file for writing/creation without following symlinks (`O_NOFOLLOW` on Unix).
+fn open_write_nofollow(path: &Path) -> io::Result<fs::File> {
+    if let Ok(meta) = fs::symlink_metadata(path) {
+        if meta.file_type().is_symlink() {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                format!("refusing to write through symlink: {}", path.display()),
+            ));
+        }
+    }
+    let mut opts = fs::OpenOptions::new();
+    opts.write(true).create(true).truncate(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        #[cfg(all(target_os = "linux", any(target_arch = "aarch64", target_arch = "arm")))]
+        const O_NOFOLLOW: i32 = 0o100000;
+        #[cfg(all(
+            target_os = "linux",
+            not(any(target_arch = "aarch64", target_arch = "arm"))
+        ))]
+        const O_NOFOLLOW: i32 = 0o400000;
+        #[cfg(target_os = "macos")]
+        const O_NOFOLLOW: i32 = 0x0100;
+        #[cfg(not(any(target_os = "linux", target_os = "macos")))]
+        const O_NOFOLLOW: i32 = 0;
+        if O_NOFOLLOW != 0 {
+            opts.custom_flags(O_NOFOLLOW);
+        }
+    }
+    opts.open(path)
+}
+
+fn write_bytes_nofollow(path: &Path, data: &[u8]) -> io::Result<()> {
+    let mut f = open_write_nofollow(path)?;
+    f.write_all(data)?;
+    f.flush()
+}
+
+/// Canonical 16-bit mono WAV writer using `open_write_nofollow` (matches `lockstep::media::write_wav`).
+fn write_wav_nofollow(path: &Path, pcm: &[i16], rate: u32) -> io::Result<()> {
+    if pcm.is_empty() {
+        return Ok(());
+    }
+    let channels: u16 = 1;
+    let byte_rate = rate * channels as u32 * 2;
+    let block_align = channels * 2;
+    let data_bytes = (pcm.len() * 2) as u32;
+
+    let mut w = BufWriter::new(open_write_nofollow(path)?);
+    w.write_all(b"RIFF")?;
+    w.write_all(&(36 + data_bytes).to_le_bytes())?;
+    w.write_all(b"WAVE")?;
+    w.write_all(b"fmt ")?;
+    w.write_all(&16u32.to_le_bytes())?;
+    w.write_all(&1u16.to_le_bytes())?;
+    w.write_all(&channels.to_le_bytes())?;
+    w.write_all(&rate.to_le_bytes())?;
+    w.write_all(&byte_rate.to_le_bytes())?;
+    w.write_all(&block_align.to_le_bytes())?;
+    w.write_all(&16u16.to_le_bytes())?;
+    w.write_all(b"data")?;
+    w.write_all(&data_bytes.to_le_bytes())?;
+    for &s in pcm {
+        w.write_all(&s.to_le_bytes())?;
+    }
+    w.flush()
+}
+
+// ─────────────────────────────────────────────────────────────────────────
 // Usage tracking (informational, no limit)
 // ─────────────────────────────────────────────────────────────────────────
 
 const USAGE_FILE: &str = ".oracle_frames_used";
 
 fn read_usage() -> u64 {
-    fs::read_to_string(USAGE_FILE)
+    if cwd_counter_disabled() {
+        return 0;
+    }
+    let p = Path::new(USAGE_FILE);
+    if fs::symlink_metadata(p).is_ok_and(|m| m.file_type().is_symlink()) {
+        return 0;
+    }
+    fs::read_to_string(p)
         .ok()
         .and_then(|s| s.trim().parse().ok())
         .unwrap_or(0)
 }
 
 fn record_usage(frames: u64) {
+    if cwd_counter_disabled() {
+        return;
+    }
     let used = read_usage();
-    let _ = fs::write(USAGE_FILE, format!("{}\n", used + frames));
+    let _ = write_bytes_nofollow(Path::new(USAGE_FILE), format!("{}\n", used + frames).as_bytes());
 }
 
 // ─────────────────────────────────────────────────────────────────────────
@@ -80,19 +264,19 @@ fn record_usage(frames: u64) {
 // ─────────────────────────────────────────────────────────────────────────
 
 /// Binary PPM (P6), RGB, mapped through spec/nes_palette.pal.
-fn write_ppm(path: &Path, fb: &[u32; NES_PIXELS]) -> std::io::Result<()> {
+fn write_ppm(path: &Path, fb: &[u32; NES_PIXELS]) -> io::Result<()> {
     let mut out = Vec::with_capacity(16 + NES_PIXELS * 3);
     write!(out, "P6\n{NES_W} {NES_H}\n255\n")?;
     for &px in fb.iter() {
         out.extend_from_slice(&[px as u8, (px >> 8) as u8, (px >> 16) as u8]);
     }
-    fs::write(path, out)
+    write_bytes_nofollow(path, &out)
 }
 
 /// Raw palette indices, exactly what emu_framebuffer() must hold:
 /// 256×240 little-endian u16, row-major, `(emphasis << 6) | colour`.
-fn write_idx(path: &Path, idx: &[u16; NES_PIXELS]) -> std::io::Result<()> {
-    let mut w = BufWriter::new(fs::File::create(path)?);
+fn write_idx(path: &Path, idx: &[u16; NES_PIXELS]) -> io::Result<()> {
+    let mut w = BufWriter::new(open_write_nofollow(path)?);
     for &v in idx.iter() {
         w.write_all(&v.to_le_bytes())?;
     }
@@ -100,10 +284,14 @@ fn write_idx(path: &Path, idx: &[u16; NES_PIXELS]) -> std::io::Result<()> {
 }
 
 /// Write frame `frame` as `<dir>/frame_NNNNN.ppm` and `.idx`.
-fn dump_frame(dir: &Path, frame: u32, reference: &dyn Reference) {
+fn dump_frame(dir: &Path, frame: u32, reference: &dyn Reference, io_root: Option<&Path>) {
     let stem = dir.join(format!("frame_{frame:05}"));
-    let res = write_ppm(&stem.with_extension("ppm"), reference.framebuffer())
-        .and_then(|_| write_idx(&stem.with_extension("idx"), reference.index_framebuffer()));
+    let ppm_path = stem.with_extension("ppm");
+    let idx_path = stem.with_extension("idx");
+    let res = validate_output_path(&ppm_path, io_root, false)
+        .and_then(|_| validate_output_path(&idx_path, io_root, false))
+        .and_then(|_| write_ppm(&ppm_path, reference.framebuffer()))
+        .and_then(|_| write_idx(&idx_path, reference.index_framebuffer()));
     if let Err(e) = res {
         eprintln!("error: write frame {frame} to {}: {e}", dir.display());
         exit(1);
@@ -212,22 +400,50 @@ struct RunArgs {
 }
 
 fn cmd_run(a: RunArgs) {
+    let task_root = canonical_root_from_env("NES_ORACLE_TASK_ROOT").unwrap_or_else(|e| {
+        eprintln!("error: {e}");
+        exit(1);
+    });
+    let session_root = canonical_root_from_env("NES_ORACLE_SESSION_DIR").unwrap_or_else(|e| {
+        eprintln!("error: {e}");
+        exit(1);
+    });
+    let io_root = session_root.as_deref().or(task_root.as_deref());
+
     let inputs = match &a.replay {
-        Some(p) => InputReplay::from_file(p).unwrap_or_else(|e| {
-            eprintln!("error: read replay {}: {e}", p.display());
-            exit(1);
-        }),
+        Some(p) => {
+            let valid_p = validate_existing_path(p, io_root).unwrap_or_else(|e| {
+                eprintln!("error: replay path {}: {e}", p.display());
+                exit(1);
+            });
+            InputReplay::from_file(&valid_p).unwrap_or_else(|e| {
+                eprintln!("error: read replay {}: {e}", p.display());
+                exit(1);
+            })
+        }
         None => InputReplay::new(),
     };
-    let rom = fs::read(&a.rom).unwrap_or_else(|e| {
+    let valid_rom = validate_existing_path(&a.rom, task_root.as_deref()).unwrap_or_else(|e| {
+        eprintln!("error: rom path {}: {e}", a.rom.display());
+        exit(1);
+    });
+    let rom = fs::read(&valid_rom).unwrap_or_else(|e| {
         eprintln!("error: read {}: {e}", a.rom.display());
         exit(1);
     });
     let mut reference = load_reference(&rom);
 
     for dir in [&a.dump_frames, &a.dump_final].into_iter().flatten() {
+        validate_output_path(dir, io_root, true).unwrap_or_else(|e| {
+            eprintln!("error: output dir {}: {e}", dir.display());
+            exit(1);
+        });
         fs::create_dir_all(dir).unwrap_or_else(|e| {
             eprintln!("error: create {}: {e}", dir.display());
+            exit(1);
+        });
+        validate_output_path(dir, io_root, true).unwrap_or_else(|e| {
+            eprintln!("error: output dir {}: {e}", dir.display());
             exit(1);
         });
     }
@@ -250,15 +466,19 @@ fn cmd_run(a: RunArgs) {
         }
         audio.extend_from_slice(&samples);
         if let Some(dir) = &a.dump_frames {
-            dump_frame(dir, frame, &*reference);
+            dump_frame(dir, frame, &*reference, io_root);
         }
     }
     if let (Some(dir), Some(last)) = (&a.dump_final, a.frames.checked_sub(1)) {
-        dump_frame(dir, last, &*reference);
+        dump_frame(dir, last, &*reference, io_root);
     }
 
     if let Some(path) = &a.dump_audio {
-        write_wav(path, &audio, audio_rate).unwrap_or_else(|e| {
+        validate_output_path(path, io_root, false).unwrap_or_else(|e| {
+            eprintln!("error: audio path {}: {e}", path.display());
+            exit(1);
+        });
+        write_wav_nofollow(path, &audio, audio_rate).unwrap_or_else(|e| {
             eprintln!("error: write wav {}: {e}", path.display());
             exit(1);
         });
@@ -281,21 +501,94 @@ fn cmd_run(a: RunArgs) {
 // CLI
 // ─────────────────────────────────────────────────────────────────────────
 
-fn parse_flag(args: &mut Vec<String>, flag: &str) -> Option<String> {
-    let idx = args.iter().position(|a| a == flag)?;
-    if idx + 1 >= args.len() {
-        eprintln!("error: {flag} needs a value");
-        exit(2);
-    }
-    let val = args.remove(idx + 1);
-    args.remove(idx);
-    Some(val)
-}
+fn parse_run_args(rest: &[String]) -> Result<RunArgs, String> {
+    let mut replay: Option<PathBuf> = None;
+    let mut dump_frames: Option<PathBuf> = None;
+    let mut dump_final: Option<PathBuf> = None;
+    let mut dump_audio: Option<PathBuf> = None;
+    let mut from: Option<u32> = None;
+    let mut positionals: Vec<String> = Vec::new();
 
-fn parse_u32(s: &str, what: &str) -> u32 {
-    s.parse().unwrap_or_else(|_| {
-        eprintln!("error: invalid {what} '{s}'");
-        exit(2);
+    let mut i = 0usize;
+    while i < rest.len() {
+        let tok = &rest[i];
+        match tok.as_str() {
+            "--replay" | "--dump-frames" | "--dump-final" | "--dump-audio" | "--from" => {
+                let Some(val) = rest.get(i + 1) else {
+                    return Err(format!("{tok} needs a value"));
+                };
+                if val.is_empty() || val.starts_with('-') {
+                    return Err(format!("invalid value '{val}' for {tok}"));
+                }
+                match tok.as_str() {
+                    "--replay" => {
+                        if replay.is_some() {
+                            return Err("duplicate option '--replay'".into());
+                        }
+                        replay = Some(PathBuf::from(val));
+                    }
+                    "--dump-frames" => {
+                        if dump_frames.is_some() {
+                            return Err("duplicate option '--dump-frames'".into());
+                        }
+                        dump_frames = Some(PathBuf::from(val));
+                    }
+                    "--dump-final" => {
+                        if dump_final.is_some() {
+                            return Err("duplicate option '--dump-final'".into());
+                        }
+                        dump_final = Some(PathBuf::from(val));
+                    }
+                    "--dump-audio" => {
+                        if dump_audio.is_some() {
+                            return Err("duplicate option '--dump-audio'".into());
+                        }
+                        dump_audio = Some(PathBuf::from(val));
+                    }
+                    "--from" => {
+                        if from.is_some() {
+                            return Err("duplicate option '--from'".into());
+                        }
+                        let n = val
+                            .parse::<u32>()
+                            .map_err(|_| format!("invalid --from '{val}'"))?;
+                        from = Some(n);
+                    }
+                    _ => unreachable!(),
+                }
+                i += 2;
+            }
+            s if s.starts_with('-') => {
+                return Err(format!("unknown option '{s}'. See `oracle help`."));
+            }
+            _ => {
+                positionals.push(tok.clone());
+                i += 1;
+            }
+        }
+    }
+
+    let rom = match positionals.first() {
+        Some(p) => PathBuf::from(p),
+        None => return Err("missing <rom> argument".into()),
+    };
+    let frames = match positionals.get(1) {
+        Some(s) => s
+            .parse::<u32>()
+            .map_err(|_| format!("invalid frame count '{s}'"))?,
+        None => 60,
+    };
+    if positionals.len() > 2 {
+        return Err(format!("unexpected argument '{}'", positionals[2]));
+    }
+    Ok(RunArgs {
+        rom,
+        frames,
+        replay,
+        dump_frames,
+        dump_final,
+        dump_audio,
+        from: from.unwrap_or(0),
     })
 }
 
@@ -309,34 +602,102 @@ fn main() {
     match args[0].as_str() {
         "help" | "--help" | "-h" => cmd_help(),
         "info" => cmd_info(),
-        "run" => {
-            let mut rest: Vec<String> = args[1..].to_vec();
-            let replay = parse_flag(&mut rest, "--replay").map(PathBuf::from);
-            let dump_frames = parse_flag(&mut rest, "--dump-frames").map(PathBuf::from);
-            let dump_final = parse_flag(&mut rest, "--dump-final").map(PathBuf::from);
-            let dump_audio = parse_flag(&mut rest, "--dump-audio").map(PathBuf::from);
-            let from = parse_flag(&mut rest, "--from").map_or(0, |s| parse_u32(&s, "--from"));
-            if let Some(unknown) = rest.iter().find(|a| a.starts_with("--")) {
-                eprintln!("error: unknown option '{unknown}'. See `oracle help`.");
+        "run" => match parse_run_args(&args[1..]) {
+            Ok(run_args) => cmd_run(run_args),
+            Err(msg) => {
+                eprintln!("error: {msg}");
                 exit(2);
             }
-            let rom: PathBuf = match rest.first() {
-                Some(p) => p.into(),
-                None => {
-                    eprintln!("error: missing <rom> argument");
-                    exit(2);
-                }
-            };
-            let frames = rest.get(1).map_or(60, |s| parse_u32(s, "frame count"));
-            if rest.len() > 2 {
-                eprintln!("error: unexpected argument '{}'", rest[2]);
-                exit(2);
-            }
-            cmd_run(RunArgs { rom, frames, replay, dump_frames, dump_final, dump_audio, from });
-        }
+        },
         other => {
             eprintln!("error: unknown command '{other}'. Use 'help', 'info' or 'run'.");
             exit(2);
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn parse_run_args_rejects_flag_like_values_and_unknown_flags() {
+        let evil: Vec<String> = [
+            "--dump-audio",
+            "--replay",
+            "--from",
+            "/tmp/pwn",
+            "dev-roms/rhde.nes",
+            "1",
+        ]
+        .into_iter()
+        .map(String::from)
+        .collect();
+        assert!(parse_run_args(&evil).is_err());
+
+        let unknown: Vec<String> = ["--out", "/tmp/pwn", "dev-roms/rhde.nes", "1"]
+            .into_iter()
+            .map(String::from)
+            .collect();
+        assert!(parse_run_args(&unknown).is_err());
+
+        let dup: Vec<String> = ["--from", "0", "--from", "1", "dev-roms/rhde.nes", "1"]
+            .into_iter()
+            .map(String::from)
+            .collect();
+        assert!(parse_run_args(&dup).is_err());
+
+        let good: Vec<String> = [
+            "dev-roms/rhde.nes",
+            "12",
+            "--from",
+            "2",
+            "--dump-audio",
+            "/task/out.wav",
+        ]
+        .into_iter()
+        .map(String::from)
+        .collect();
+        let parsed = parse_run_args(&good).expect("valid args should parse");
+        assert_eq!(parsed.frames, 12);
+        assert_eq!(parsed.from, 2);
+        assert_eq!(parsed.dump_audio, Some(PathBuf::from("/task/out.wav")));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn open_write_nofollow_rejects_symlink_and_containment_rejects_escape() {
+        use std::os::unix::fs::symlink;
+        let base = env::temp_dir().join(format!("nes-oracle-test-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&base);
+        let root = base.join("task");
+        let outside = base.join("outside.txt");
+        fs::create_dir_all(&root).unwrap();
+        fs::write(&outside, b"secret").unwrap();
+
+        let link = root.join("evil_link");
+        symlink(&outside, &link).unwrap();
+
+        assert!(
+            open_write_nofollow(&link).is_err(),
+            "open_write_nofollow must refuse symlink targets"
+        );
+        assert_eq!(fs::read(&outside).unwrap(), b"secret");
+
+        let canon_root = fs::canonicalize(&root).unwrap();
+        assert!(
+            validate_output_path(&link, Some(&canon_root), false).is_err(),
+            "validate_output_path must reject symlink escaping root"
+        );
+        assert!(
+            validate_output_path(&outside, Some(&canon_root), false).is_err(),
+            "validate_output_path must reject paths outside root"
+        );
+        assert!(
+            validate_output_path(&root.join("ok.wav"), Some(&canon_root), false).is_ok(),
+            "validate_output_path must allow regular file inside root"
+        );
+
+        let _ = fs::remove_dir_all(&base);
     }
 }

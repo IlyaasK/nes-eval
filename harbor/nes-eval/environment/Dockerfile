@@ -5,3 +5,4 @@ ARG NES_EVAL_TASK_IMAGE=nes-eval-task:latest
 FROM ${NES_EVAL_TASK_IMAGE}
 
 WORKDIR /task
+USER agent

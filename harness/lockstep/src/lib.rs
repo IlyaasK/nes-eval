@@ -568,59 +568,97 @@ pub fn lockstep_with_options(
     r.replay_score_deduped = if run_count > 0 {
         (deduped / run_count as f64) as f32
     } else {
-        1.0
+        0.0
     };
 
     LockstepOutput { result: r, ref_audio, cand_audio, audio_rate }
 }
 
-/// Minimum fraction of pixels matching a dominant background colour for a
-/// frame to count as "flat" (candidate stuck on a single colour or painting
-/// tiny noise/corners to evade detection). 99.0% still allows real NES
-/// minimal HUD/text frames while blocking 1-pixel or 80-pixel corner bypasses.
+/// Minimum fraction of pixels matching the modal colour for a frame to count as
+/// "flat" (candidate stuck on a single colour or painting tiny noise/corners to
+/// evade detection). 99.0% still allows real NES minimal HUD/text frames while
+/// blocking 1-pixel, 2-pixel anchor, or 80-pixel corner bypasses.
 pub const FLAT_FRAME_THRESHOLD: f64 = 0.99;
 
-/// True when ≥ `FLAT_FRAME_THRESHOLD` of the frame's pixels match either
-/// corner pixel `fb[0]` or center pixel `fb[NES_PIXELS / 2]`.
+/// Exact modal-colour check over RGBA framebuffers using Boyer-Moore majority
+/// selection (valid because `FLAT_FRAME_THRESHOLD = 0.99 > 0.50`) followed by
+/// an exact count pass. Immune to 2-pixel anchor tampering.
 pub fn is_flat_frame(fb: &[u32; NES_PIXELS]) -> bool {
-    let max_mismatch = NES_PIXELS - (NES_PIXELS as f64 * FLAT_FRAME_THRESHOLD).ceil() as usize;
-    for anchor in [rgb(fb[0]), rgb(fb[NES_PIXELS / 2])] {
-        let mut mismatches = 0usize;
-        let mut flat = true;
-        for &p in fb.iter() {
-            if rgb(p) != anchor {
-                mismatches += 1;
-                if mismatches > max_mismatch {
-                    flat = false;
-                    break;
-                }
-            }
-        }
-        if flat {
-            return true;
+    let min_dominant = (NES_PIXELS as f64 * FLAT_FRAME_THRESHOLD).ceil() as usize;
+    let mut candidate = 0u32;
+    let mut balance = 0usize;
+    for &p in fb.iter() {
+        let c = rgb(p);
+        if balance == 0 {
+            candidate = c;
+            balance = 1;
+        } else if c == candidate {
+            balance += 1;
+        } else {
+            balance -= 1;
         }
     }
-    false
+    let mut count = 0usize;
+    for &p in fb.iter() {
+        if rgb(p) == candidate {
+            count += 1;
+        }
+    }
+    count >= min_dominant
 }
 
-/// Index-space equivalent of `is_flat_frame` with early exit.
-pub fn is_flat_frame_idx(idx: &[u16; NES_PIXELS]) -> bool {
-    let max_mismatch = NES_PIXELS - (NES_PIXELS as f64 * FLAT_FRAME_THRESHOLD).ceil() as usize;
-    for anchor_idx in [idx[0], idx[NES_PIXELS / 2]] {
-        let anchor_rgb = palette::INDEX_TO_RGBA[(anchor_idx & 0x1FF) as usize];
-        let mut mismatches = 0usize;
-        let mut flat = true;
-        for &p in idx.iter() {
-            if p != anchor_idx && palette::INDEX_TO_RGBA[(p & 0x1FF) as usize] != anchor_rgb {
-                mismatches += 1;
-                if mismatches > max_mismatch {
-                    flat = false;
+/// Canonical 9-bit palette index mapping collapsing duplicate RGBA colours
+/// (e.g. equivalent NES blacks `$0F`/`$1F`/`$2F`/`$3F`/`$0E`) onto the same
+/// histogram bucket so multi-index dithering of a flat colour cannot bypass the
+/// modal-colour check.
+fn canonical_palette_index_map() -> &'static [u16; 512] {
+    static MAP: std::sync::OnceLock<[u16; 512]> = std::sync::OnceLock::new();
+    MAP.get_or_init(|| {
+        let mut map = [0u16; 512];
+        for i in 0..512usize {
+            let rgba = palette::INDEX_TO_RGBA[i];
+            let mut canon = i;
+            for j in 0..i {
+                if palette::INDEX_TO_RGBA[j] == rgba {
+                    canon = j;
                     break;
                 }
             }
+            map[i] = canon as u16;
         }
-        if flat {
-            return true;
+        map
+    })
+}
+
+/// Exact `[u32; 512]` modal-colour histogram check over 9-bit NES palette
+/// indices (`idx[i] & 0x1FF`). Returns true when the dominant colour accounts
+/// for `>= FLAT_FRAME_THRESHOLD` (99.0%) of all pixels.
+pub fn is_flat_frame_idx(idx: &[u16; NES_PIXELS]) -> bool {
+    let min_dominant = (NES_PIXELS as f64 * FLAT_FRAME_THRESHOLD).ceil() as u32;
+    let mut counts = [0u32; 512];
+    for &p in idx.iter() {
+        counts[(p & 0x1FF) as usize] += 1;
+    }
+    let mut max_raw = 0u32;
+    for &c in counts.iter() {
+        if c > max_raw {
+            max_raw = c;
+        }
+    }
+    if max_raw >= min_dominant {
+        return true;
+    }
+    // Also merge indices that render to identical RGBA colours (e.g. $0F & $1F).
+    let canon = canonical_palette_index_map();
+    let mut merged = [0u32; 512];
+    for i in 0..512usize {
+        let c = counts[i];
+        if c > 0 {
+            let slot = canon[i] as usize;
+            merged[slot] += c;
+            if merged[slot] >= min_dominant {
+                return true;
+            }
         }
     }
     false
@@ -704,6 +742,41 @@ mod tests {
         assert!(!is_flat_frame_idx(&varied));
         assert!(video::ssim_floored_idx(&varied, &varied) < 1e-9);
         assert!(video::ssim_floored_idx(&varied, &flat) > 0.5);
+    }
+
+    #[test]
+    fn two_pixel_anchor_tampering_and_dithered_black_are_still_flat() {
+        let mut two_px = [0x0Fu16; NES_PIXELS];
+        two_px[0] = 0x30;
+        two_px[NES_PIXELS / 2] = 0x21;
+        assert!(
+            is_flat_frame_idx(&two_px),
+            "2-pixel anchor tampering on a solid screen must still be detected as flat"
+        );
+
+        let mut dither_black = [0x0Fu16; NES_PIXELS];
+        for (i, px) in dither_black.iter_mut().enumerate() {
+            *px = if i % 2 == 0 { 0x0F } else { 0x1F };
+        }
+        assert!(
+            is_flat_frame_idx(&dither_black),
+            "alternating equivalent-RGBA black palette indices must still be detected as flat"
+        );
+
+        let mut two_px_rgba = [0xFF00_0000u32; NES_PIXELS];
+        two_px_rgba[0] = 0xFFFF_FFFF;
+        two_px_rgba[NES_PIXELS / 2] = 0xFF12_3456;
+        assert!(
+            is_flat_frame(&two_px_rgba),
+            "2-pixel anchor tampering on RGBA frame must still be detected as flat"
+        );
+    }
+
+    #[test]
+    fn empty_compare_result_fails_closed_to_zero() {
+        let empty = CompareResult::new(0);
+        assert_eq!(empty.video_score(), 0.0);
+        assert_eq!(empty.endstate_score(), 0.0);
     }
 
     #[test]
