@@ -1,6 +1,7 @@
 /target/
 /out/
 /results/
+/.cache/
 # Local reference material, not part of NES Eval
 /gba-eval/
 /gba-eval-blog/

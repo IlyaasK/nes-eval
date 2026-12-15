@@ -44,13 +44,17 @@ it supplied, not the shared-volume staging paths.
 
 Forked from GBA Eval's quickstart/task/oracle-client (MIT).
 """
-import json, os, shutil, socket, sys, urllib.request, urllib.error, uuid
+import json, os, shutil, socket, stat, sys, urllib.request, urllib.error, uuid
 
 SERVICES_URL = os.environ.get("NES_SERVICES_URL", "http://services:8001")
 SERVICES_TOKEN = os.environ.get("NES_SERVICES_TOKEN", "")
 DUMP_FLAGS = {"--dump-frames", "--dump-final", "--dump-audio", "--dump", "--output", "-o"}
 INPUT_FLAGS = {"--replay"}
+VALUE_FLAGS = DUMP_FLAGS | INPUT_FLAGS | {"--from"}
+TASK_ROOT = "/task"
+TMP_ROOT = "/tmp"
 SHARE_ROOT = "/task/.oracle-out"
+MAX_ROM_BYTES = 8 * 1024 * 1024
 
 
 def _mkshared(path):
@@ -62,61 +66,289 @@ def _mkshared(path):
     except OSError: pass
 
 
+def _resolve_existing_path(abs_path: str) -> str:
+    """Resolve `os.path.realpath` across all existing parent/target components of `abs_path`."""
+    cur = os.path.normpath(abs_path)
+    tail: list[str] = []
+    while not os.path.lexists(cur):
+        parent = os.path.dirname(cur)
+        if parent == cur:
+            break
+        tail.append(os.path.basename(cur))
+        cur = parent
+    resolved = os.path.realpath(cur)
+    for part in reversed(tail):
+        resolved = os.path.join(resolved, part)
+    return os.path.normpath(resolved)
+
+
+def _has_symlink_component_under(root: str, abs_path: str) -> bool:
+    """Return True if any existing component of `abs_path` beneath `root` is a symlink."""
+    root_norm = os.path.normpath(root)
+    pfx = root_norm.rstrip("/") + "/"
+    if not abs_path.startswith(pfx):
+        return False
+    cur = root_norm
+    for part in abs_path[len(pfx):].split("/"):
+        if not part or part == ".":
+            continue
+        cur = os.path.join(cur, part)
+        if os.path.islink(cur):
+            return True
+    return False
+
+
+def _cleanup_moves(moves):
+    for _, shared in moves:
+        try: shutil.rmtree(os.path.dirname(shared))
+        except OSError: pass
+
+
 def _rewrite_dump_paths(args):
+    """Normalize and validate `--dump-*` output paths locally before contacting `oracle-server`.
+
+    - Resolves relative/unnormalized paths (`../tmp/ref`, `/task/../tmp/ref`) and existing
+      parent/target symlinks via `os.path.normpath` + `os.path.realpath`.
+    - Stages `/tmp/...` outputs cleanly under `SHARE_ROOT`.
+    - Fails locally (never forwarding to `oracle-server`) if the path resolves outside both
+      `TASK_ROOT` and `TMP_ROOT`, traverses a symlink, targets `TMP_ROOT` itself, or targets
+      `TASK_ROOT` directly for file outputs like `--dump-audio`.
+
+    Returns `(new_args_or_None, moves, error_msg_or_None)`.
+    """
     new_args, moves = [], []
+    real_task = os.path.realpath(TASK_ROOT)
+    real_tmp = os.path.realpath(TMP_ROOT)
+    task_pfx = real_task.rstrip("/") + "/"
+    tmp_pfx = real_tmp.rstrip("/") + "/"
+    dir_dump_flags = {"--dump-frames", "--dump-final"}
+
     i = 0
     while i < len(args):
         a = args[i]
         if a in DUMP_FLAGS and i + 1 < len(args):
             val = args[i + 1]
-            if val.startswith("/") and val != "/task" and not val.startswith("/task/"):
+            if not val or "\x00" in val or val.startswith("-"):
+                _cleanup_moves(moves)
+                return None, [], f"oracle: invalid output path for {a}: {val!r}"
+            abs_val = os.path.normpath(val if val.startswith("/") else os.path.abspath(val))
+            real_val = _resolve_existing_path(abs_val)
+
+            if real_val == real_task:
+                if a in dir_dump_flags:
+                    new_args.extend([a, real_task])
+                    i += 2
+                    continue
+                _cleanup_moves(moves)
+                return None, [], f"oracle: {a} cannot target {TASK_ROOT} directly: {val}"
+
+            if real_val.startswith(task_pfx):
+                if (
+                    os.path.islink(abs_val)
+                    or _has_symlink_component_under(real_task, abs_val)
+                    or _has_symlink_component_under(TASK_ROOT, abs_val)
+                ):
+                    _cleanup_moves(moves)
+                    return None, [], f"oracle: refusing symlink in output path for {a}: {val}"
+                new_args.extend([a, real_val])
+                i += 2
+                continue
+
+            if real_val.startswith(tmp_pfx):
+                if (
+                    os.path.islink(abs_val)
+                    or _has_symlink_component_under(real_tmp, abs_val)
+                    or _has_symlink_component_under(TMP_ROOT, abs_val)
+                ):
+                    _cleanup_moves(moves)
+                    return None, [], f"oracle: refusing symlink in output path for {a}: {val}"
                 _mkshared(SHARE_ROOT)
                 tmp_parent = os.path.join(SHARE_ROOT, uuid.uuid4().hex)
                 _mkshared(tmp_parent)
-                base = os.path.basename(val.rstrip("/")) or "out"
+                base = os.path.basename(real_val.rstrip("/")) or "out"
                 shared = os.path.join(tmp_parent, base)
                 new_args.extend([a, shared])
-                moves.append((val, shared))
+                moves.append((abs_val, shared))
                 i += 2
                 continue
+
+            _cleanup_moves(moves)
+            return (
+                None,
+                [],
+                f"oracle: {a} output path must be under {TASK_ROOT} or {TMP_ROOT}: {val}",
+            )
         new_args.append(a)
         i += 1
-    return new_args, moves
+    return new_args, moves, None
+
+
+def _stage_rom_path(raw_rom: str, *, for_session: bool = False):
+    """Validate and, if under TMP_ROOT, safely stage a regular ROM file into SHARE_ROOT.
+
+    Rejects symlinks, non-regular files, oversized (> 8 MiB) ROMs, and paths outside
+    TASK_ROOT and TMP_ROOT locally so honest `/tmp/*.nes` workflows never trigger false
+    path-escape tamper penalties on `oracle-server`.
+
+    Returns `(effective_path, staging_tuple_or_None, error_msg_or_None)`.
+    """
+    if not raw_rom or "\x00" in raw_rom or raw_rom.startswith("-"):
+        return None, None, f"oracle: invalid ROM path: {raw_rom!r}"
+
+    abs_rom = raw_rom if raw_rom.startswith("/") else os.path.abspath(raw_rom)
+    norm_rom = os.path.normpath(abs_rom)
+    real_task = os.path.realpath(TASK_ROOT)
+    real_tmp = os.path.realpath(TMP_ROOT)
+    task_pfx = TASK_ROOT.rstrip("/") + "/"
+    tmp_pfx = TMP_ROOT.rstrip("/") + "/"
+
+    in_task = norm_rom.startswith(task_pfx) or norm_rom.startswith(real_task + "/")
+    in_tmp = norm_rom.startswith(tmp_pfx) or norm_rom.startswith(real_tmp + "/")
+
+    if in_task:
+        real_rom = os.path.realpath(abs_rom)
+        if not real_rom.startswith(real_task + "/"):
+            return None, None, f"oracle: refusing ROM resolving outside {TASK_ROOT}: {raw_rom}"
+        if os.path.exists(abs_rom):
+            try:
+                st = os.stat(abs_rom)
+            except OSError as e:
+                return None, None, f"oracle: cannot access ROM {raw_rom}: {e}"
+            if not stat.S_ISREG(st.st_mode):
+                return None, None, f"oracle: ROM path is not a regular file: {raw_rom}"
+            if st.st_size > MAX_ROM_BYTES:
+                return None, None, f"oracle: ROM exceeds 8 MiB limit ({st.st_size} > {MAX_ROM_BYTES} bytes): {raw_rom}"
+        return real_rom, None, None
+
+    if in_tmp:
+        if os.path.islink(abs_rom):
+            return None, None, f"oracle: refusing to stage symlink ROM: {raw_rom}"
+        if not os.path.exists(abs_rom):
+            return None, None, f"oracle: ROM file not found: {raw_rom}"
+        try:
+            st = os.lstat(abs_rom)
+        except OSError as e:
+            return None, None, f"oracle: cannot stat ROM {raw_rom}: {e}"
+        if not stat.S_ISREG(st.st_mode):
+            return None, None, f"oracle: ROM path is not a regular file: {raw_rom}"
+        real_rom = os.path.realpath(abs_rom)
+        if not real_rom.startswith(real_tmp + "/"):
+            return None, None, f"oracle: refusing to stage ROM resolving outside {TMP_ROOT}: {raw_rom}"
+        if st.st_size > MAX_ROM_BYTES:
+            return None, None, f"oracle: ROM exceeds 8 MiB limit ({st.st_size} > {MAX_ROM_BYTES} bytes): {raw_rom}"
+        base_root = os.path.join(SHARE_ROOT, "session-roms") if for_session else SHARE_ROOT
+        _mkshared(SHARE_ROOT)
+        if for_session:
+            _mkshared(base_root)
+        tmp_parent = os.path.join(base_root, uuid.uuid4().hex)
+        _mkshared(tmp_parent)
+        base = os.path.basename(real_rom) or "rom.nes"
+        shared = os.path.join(tmp_parent, base)
+        try:
+            shutil.copyfile(real_rom, shared)
+            try:
+                os.chmod(shared, 0o664)
+            except OSError:
+                pass
+        except OSError as e:
+            try:
+                shutil.rmtree(tmp_parent)
+            except OSError:
+                pass
+            return None, None, f"oracle: could not stage ROM {raw_rom}: {e}"
+        return shared, (shared, raw_rom), None
+
+    return None, None, f"oracle: ROM path must be a regular file under {TASK_ROOT} or {TMP_ROOT}: {raw_rom}"
 
 
 def _stage_input_paths(args):
-    """Copy agent-side input files into the shared volume and rewrite
-    the flag to point at the staged copy. Returns (new_args, stagings)
-    where stagings is a list of (shared_path, original_path) tuples for
-    stdout/stderr rewriting + cleanup."""
+    """Validate and stage agent-side input files (`--replay` and `/tmp` `<rom>` in `run`)
+    into the shared volume. Fails locally on missing `--replay` or invalid ROM paths
+    instead of forwarding paths outside `/task` to `oracle-server`.
+
+    Returns `(new_args_or_None, stagings, error_msg_or_None)`.
+    """
     new_args, stagings = [], []
+    is_run = bool(args) and args[0] == "run"
+    seen_rom = False
+    real_task = os.path.realpath(TASK_ROOT)
     i = 0
     while i < len(args):
         a = args[i]
+        if i == 0 and is_run:
+            new_args.append(a)
+            i += 1
+            continue
         if a in INPUT_FLAGS and i + 1 < len(args):
             val = args[i + 1]
-            if val and not val.startswith("/task/") and val != "/task":
-                src = val if val.startswith("/") else os.path.abspath(val)
-                if os.path.isfile(src):
-                    _mkshared(SHARE_ROOT)
-                    tmp_parent = os.path.join(SHARE_ROOT, uuid.uuid4().hex)
-                    _mkshared(tmp_parent)
-                    base = os.path.basename(src) or "input"
-                    shared = os.path.join(tmp_parent, base)
-                    try:
-                        shutil.copyfile(src, shared)
-                        try: os.chmod(shared, 0o664)
-                        except OSError: pass
-                    except OSError as e:
-                        print(f"oracle: could not stage {a} {val}: {e}", file=sys.stderr)
-                    else:
-                        new_args.extend([a, shared])
-                        stagings.append((shared, val))
-                        i += 2
-                        continue
+            if not val or val.startswith("-"):
+                new_args.extend([a, val])
+                i += 2
+                continue
+            src = val if val.startswith("/") else os.path.abspath(val)
+            if not os.path.exists(src):
+                return None, stagings, f"oracle: {a} file not found: {val}"
+            norm_src = os.path.normpath(src)
+            in_task_norm = norm_src.startswith(TASK_ROOT.rstrip("/") + "/") or norm_src.startswith(real_task + "/")
+            if not in_task_norm and os.path.islink(src):
+                return None, stagings, f"oracle: refusing to stage symlink for {a}: {val}"
+            try:
+                st = os.lstat(src) if not in_task_norm else os.stat(src)
+            except OSError as e:
+                return None, stagings, f"oracle: cannot access {a} {val}: {e}"
+            if not stat.S_ISREG(st.st_mode):
+                return None, stagings, f"oracle: {a} path is not a regular file: {val}"
+            if st.st_size > MAX_ROM_BYTES:
+                return None, stagings, f"oracle: {a} exceeds 8 MiB limit ({st.st_size} > {MAX_ROM_BYTES} bytes): {val}"
+            real_src = os.path.realpath(src)
+            if in_task_norm:
+                if not real_src.startswith(real_task + "/"):
+                    return None, stagings, f"oracle: refusing {a} resolving outside {TASK_ROOT}: {val}"
+                new_args.extend([a, real_src])
+                i += 2
+                continue
+            if real_src.startswith(real_task + "/"):
+                new_args.extend([a, real_src])
+                i += 2
+                continue
+            _mkshared(SHARE_ROOT)
+            tmp_parent = os.path.join(SHARE_ROOT, uuid.uuid4().hex)
+            _mkshared(tmp_parent)
+            base = os.path.basename(real_src) or "input"
+            shared = os.path.join(tmp_parent, base)
+            try:
+                shutil.copyfile(real_src, shared)
+                try:
+                    os.chmod(shared, 0o664)
+                except OSError:
+                    pass
+            except OSError as e:
+                try:
+                    shutil.rmtree(tmp_parent)
+                except OSError:
+                    pass
+                return None, stagings, f"oracle: could not stage {a} {val}: {e}"
+            new_args.extend([a, shared])
+            stagings.append((shared, val))
+            i += 2
+            continue
+        if a in VALUE_FLAGS and i + 1 < len(args):
+            new_args.extend([a, args[i + 1]])
+            i += 2
+            continue
+        if is_run and not seen_rom and not a.startswith("-"):
+            seen_rom = True
+            staged_rom, stg, err = _stage_rom_path(a, for_session=False)
+            if err is not None:
+                return None, stagings, err
+            new_args.append(staged_rom)
+            if stg is not None:
+                stagings.append(stg)
+            i += 1
+            continue
         new_args.append(a)
         i += 1
-    return new_args, stagings
+    return new_args, stagings, None
 
 
 def _cleanup_stagings(stagings):
@@ -220,10 +452,18 @@ def _session_dispatch(args: list[str]) -> int:
         if not rest:
             print("oracle session start: need <rom>", file=sys.stderr)
             return 2
-        resp = _http("POST", "/oracle/session",
-                     json.dumps({"rom": rest[0], "cwd": os.getcwd()}).encode())
-        if resp is None:
+        staged_rom, stg, err = _stage_rom_path(rest[0], for_session=True)
+        if err is not None:
+            print(err, file=sys.stderr)
             return 2
+        resp = _http("POST", "/oracle/session",
+                     json.dumps({"rom": staged_rom, "cwd": os.getcwd()}).encode())
+        if resp is None:
+            if stg is not None:
+                _cleanup_stagings([stg])
+            return 2
+        if stg is not None and isinstance(resp, dict) and resp.get("rom") == stg[0]:
+            resp["rom"] = stg[1]
         print(json.dumps(resp))
         return 0
 
@@ -306,12 +546,22 @@ def main() -> int:
         return _session_dispatch(args[1:])
 
     # One-shot CLI (help, info, run). Stage inputs before outputs so a
-    # staging failure bails before creating output-path scratch dirs.
-    args, stagings = _stage_input_paths(args)
-    new_args, moves = _rewrite_dump_paths(args)
+    # staging failure bails locally before creating scratch dirs or hitting oracle-server.
+    args, stagings, stage_err = _stage_input_paths(args)
+    if stage_err is not None:
+        _cleanup_stagings(stagings)
+        print(stage_err, file=sys.stderr)
+        return 2
+    new_args, moves, dump_err = _rewrite_dump_paths(args)
+    if dump_err is not None:
+        _cleanup_moves(moves)
+        _cleanup_stagings(stagings)
+        print(dump_err, file=sys.stderr)
+        return 2
     req = {"cwd": os.getcwd(), "args": new_args}
     data = _http("POST", "/oracle", json.dumps(req).encode())
     if data is None:
+        _cleanup_moves(moves)
         _cleanup_stagings(stagings)
         return 2
     try: _restore(moves)

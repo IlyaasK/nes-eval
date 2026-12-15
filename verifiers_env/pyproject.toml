@@ -4,8 +4,8 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "nes-eval-env"
-version = "2.1.0"
-description = "Prime Intellect verifiers v1 / Harbor environment package for NES Eval v2.1 (Nintendo Entertainment System emulator)"
+version = "2.7.0"
+description = "Prime Intellect verifiers v1 / Harbor environment package for NES Eval v2.7 (Nintendo Entertainment System emulator)"
 requires-python = ">=3.11"
 dependencies = []
 

@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# SHA-256 cached calibration & EvalGen alignment runner for NES Eval v2.1.
+# SHA-256 cached calibration & EvalGen alignment runner for NES Eval v2.7.
 # Skips in <0.1s when grader binary + corpus + candidates match `.calibrate.stamp`.
 #   ./scripts/calibrate.sh [--force] [--quick]
 set -euo pipefail
@@ -101,9 +101,9 @@ PY
   fi
 
   local -a CANDIDATES=(
-    "pos-reference:reference/nes-ref.wasm:positive:0.999:1.001"
-    "pos-nes-core:candidates/nes-core/nes_core.wasm:positive:0.80:0.96"
-    "mut-bug-no-tri-noise:candidates/broken/bug-no-tri-noise.wasm:mutant:0.70:0.99"
+    "pos-reference:reference/nes-ref.wasm:positive:0.94:0.96"
+    "pos-nes-core:candidates/nes-core/nes_core.wasm:positive:0.62:0.75"
+    "mut-bug-no-tri-noise:candidates/broken/bug-no-tri-noise.wasm:mutant:0.65:0.96"
     "mut-bug-scanline:candidates/broken/bug-scanline.wasm:mutant:0.15:0.95"
     "mut-bug-ab-swap:candidates/broken/bug-ab-swap.wasm:mutant:0.40:0.92"
     "mut-broken:candidates/broken/broken.wasm:mutant:0.05:0.30"
@@ -163,7 +163,7 @@ cov = tp / float(tp + fn) if (tp + fn) else 1.0
 ffr = fp / float(fp + tn) if (fp + tn) else 0.0
 align = (2.0 * cov * (1.0 - ffr) / (cov + 1.0 - ffr)) if (cov + 1.0 - ffr) else 0.0
 ledger = {
-    "version": "2.1",
+    "version": "2.7",
     "evalgen": {"tp": tp, "fn": fn, "fp": fp, "tn": tn, "coverage": round(cov, 4), "ffr": round(ffr, 4), "alignment": round(align, 4)},
     "entries": rows,
 }

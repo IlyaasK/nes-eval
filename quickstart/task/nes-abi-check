@@ -1,12 +1,13 @@
 #!/usr/bin/env python3
 """Local WASM ABI smoke-tester for NES-Eval candidates (runs in <0.5s via wasmtime CLI).
 
-Verifies all 10 ABI exports (`spec/ABI.md`), ensures `emu_init()` succeeds,
-`emu_rom_buffer()` returns a valid allocated pointer (>= 16, not Vec::new() == 0x1),
-`emu_audio_rate()` is 44100, and `emu_load_rom` + 3 calls to `emu_run_frame` execute
+Verifies all 10 ABI exports (`spec/ABI.md`), ensures `emu_init()` returns non-zero,
+`emu_rom_buffer()` returns a valid allocated pointer (>= 16, not Vec::new() == 0x1)
+with full 8 MiB (8,388,608-byte) bounds inside Wasm linear memory, `emu_audio_rate()`
+is 44100, and `emu_load_rom` + 3 calls to `emu_run_frame` + `emu_reset` execute
 without trapping inside wasmtime under deterministic relaxed SIMD.
 """
-import os, pathlib, subprocess, sys, tempfile
+import pathlib, subprocess, sys, tempfile
 
 
 def main() -> int:
@@ -15,17 +16,8 @@ def main() -> int:
         print(f"nes-abi-check: wasm file not found: {wasm}", file=sys.stderr)
         return 2
 
-    # Minimal 24,592-byte valid iNES NROM-128 ROM (infinite JMP $8000 loop)
-    rom = bytearray(16 + 16384 + 8192)
-    rom[0:4] = b"NES\x1a"
-    rom[4] = 1  # 1x 16KB PRG
-    rom[5] = 1  # 1x 8KB CHR
-    # Reset vector -> $8000; $8000: 4C 00 80 (JMP $8000)
-    rom[16:19] = bytes([0x4C, 0x00, 0x80])
-    rom[16 + 0x3FFC : 16 + 0x3FFE] = bytes([0x00, 0x80])
-
     # Run a tiny WAT driver that imports the candidate module and checks ABI invariants.
-    wat = f"""(module
+    wat = """(module
   (import "emu" "memory" (memory 1))
   (import "emu" "emu_init" (func $init (result i32)))
   (import "emu" "emu_rom_buffer" (func $rom_buf (result i32)))
@@ -40,14 +32,22 @@ def main() -> int:
 
   (func (export "check") (result i32)
     (local $ptr i32)
+    (local $fbp i32)
     (local $rc i32)
-    ;; 1. emu_init() == 0 (or non-trapping)
+    ;; 1. emu_init() != 0 (non-zero == success per spec/ABI.md)
     (local.set $rc (call $init))
+    (if (i32.eqz (local.get $rc))
+      (then (return (i32.const 5))))
     ;; 2. emu_rom_buffer() >= 16 (rejects dangling Vec::new().as_mut_ptr() == 0x1)
     (local.set $ptr (call $rom_buf))
     (if (i32.lt_u (local.get $ptr) (i32.const 16))
       (then (return (i32.const 10))))
-    ;; 3. Write minimal iNES header + JMP $8000 into rom_buf
+    ;; 2b. Validate full 8 MiB ROM buffer bounds (ptr + 8388608 <= memory.size * 65536)
+    (if (i64.gt_u
+          (i64.add (i64.extend_i32_u (local.get $ptr)) (i64.const 8388608))
+          (i64.shl (i64.extend_i32_u (memory.size)) (i64.const 16)))
+      (then (return (i32.const 15))))
+    ;; 3. Write minimal 24,592-byte iNES NROM-128 header + JMP $8000 into rom_buf
     (i32.store (local.get $ptr) (i32.const 0x1a53454e))
     (i32.store8 (i32.add (local.get $ptr) (i32.const 4)) (i32.const 1))
     (i32.store8 (i32.add (local.get $ptr) (i32.const 5)) (i32.const 1))
@@ -59,12 +59,19 @@ def main() -> int:
     ;; 4. emu_load_rom(24592) != 0 (non-zero == success per spec/ABI.md)
     (if (i32.eqz (call $load_rom (i32.const 24592)))
       (then (return (i32.const 20))))
-    ;; 5. emu_framebuffer() >= 16 and emu_audio_rate() == 44100
-    (if (i32.lt_u (call $fb) (i32.const 16))
+    ;; 5. emu_framebuffer() >= 16 and fits 256*240*2 (122880) bytes in linear memory
+    (local.set $fbp (call $fb))
+    (if (i32.lt_u (local.get $fbp) (i32.const 16))
       (then (return (i32.const 30))))
+    (if (i64.gt_u
+          (i64.add (i64.extend_i32_u (local.get $fbp)) (i64.const 122880))
+          (i64.shl (i64.extend_i32_u (memory.size)) (i64.const 16)))
+      (then (return (i32.const 35))))
+    ;; 6. emu_audio_rate() == 44100
     (if (i32.ne (call $arate) (i32.const 44100))
       (then (return (i32.const 40))))
-    ;; 6. Run 3 frames (frame 0 = 0 samples, frame 1..2 = active audio)
+    ;; 7. Run 3 frames (frame 0 = 0 samples, frame 1..2 = active audio) + reset
+    (call $set_keys (i32.const 0))
     (call $run_frame)
     (call $run_frame)
     (call $run_frame)
@@ -92,10 +99,13 @@ def main() -> int:
         out = (p.stdout or "").strip().splitlines()
         code = out[-1].strip() if out else ""
         msgs = {
-            "0": f"OK: {wasm} passed all 10 ABI exports, rom_buf>=16, rate=44100, load_rom + 3 frames + reset",
+            "0": f"OK: {wasm} passed all 10 ABI exports, emu_init!=0, 8 MiB rom_buf bounds, fb bounds, rate=44100, load_rom + 3 frames + reset",
+            "5": "FAIL: emu_init() returned 0 (must return non-zero on success per spec/ABI.md)",
             "10": "FAIL: emu_rom_buffer() returned invalid/dangling pointer < 16 (e.g. Vec::new().as_mut_ptr() == 0x1)",
-            "20": "FAIL: emu_load_rom(24592) returned non-zero on minimal valid NROM-128 ROM",
+            "15": "FAIL: emu_rom_buffer() + 8 MiB (8,388,608 bytes) exceeds Wasm linear memory bounds",
+            "20": "FAIL: emu_load_rom(24592) returned 0 (failure) on minimal valid NROM-128 ROM (must return non-zero on success per spec/ABI.md)",
             "30": "FAIL: emu_framebuffer() returned invalid pointer < 16 after emu_load_rom",
+            "35": "FAIL: emu_framebuffer() + 122,880 bytes exceeds Wasm linear memory bounds",
             "40": "FAIL: emu_audio_rate() != 44100",
         }
         if code == "0":

@@ -691,6 +691,7 @@ name = "oracle"
 version = "0.1.0"
 dependencies = [
  "grader",
+ "libc",
  "lockstep",
  "serde_json",
 ]

@@ -11,14 +11,15 @@
 //!                             [--dump-audio <file>] [--from <n>]
 //!   oracle info
 //!
-//! Usage is tracked (frames executed) but not limited.
+//! Usage is metered under a generous session budget in the containerized services sidecar.
 //!
 //! Forked from GBA Eval's harness/oracle (MIT) and adapted to the NES:
 //! 256×240 palette-index frames, mono audio at 44 100 Hz.
 
 use std::env;
+use std::ffi::{OsStr, OsString};
 use std::fs;
-use std::io::{self, BufWriter, Write};
+use std::io::{self, BufWriter, Read, Write};
 use std::path::{Component, Path, PathBuf};
 use std::process::exit;
 
@@ -33,6 +34,69 @@ const DEFAULT_REF_WASM: &str = "/opt/nes-eval/nes-ref.wasm";
 /// Fuel budgets: the grader's defaults (corpus/grader.yaml).
 const FUEL_PER_FRAME: u64 = 500_000_000;
 const FUEL_LOAD_ROM: u64 = 60_000_000_000;
+
+/// Maximum ROM file size accepted by the oracle (8 MiB, matching spec/ABI.md).
+const MAX_ROM_BYTES: u64 = 8 * 1024 * 1024;
+/// Maximum input replay file size accepted by the oracle (8 MiB).
+const MAX_REPLAY_BYTES: u64 = 8 * 1024 * 1024;
+
+fn open_read_regular_capped(path: &Path, max_bytes: u64, label: &str) -> io::Result<Vec<u8>> {
+    let meta = fs::metadata(path)?;
+    if !meta.is_file() {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            format!("{label} path is not a regular file: {}", path.display()),
+        ));
+    }
+    if meta.len() > max_bytes {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            format!(
+                "{label} exceeds {max_bytes} byte limit ({} bytes)",
+                meta.len()
+            ),
+        ));
+    }
+    let mut opts = fs::OpenOptions::new();
+    opts.read(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        opts.custom_flags(libc::O_NONBLOCK);
+    }
+    let f = opts.open(path)?;
+    let fmeta = f.metadata()?;
+    if !fmeta.is_file() {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            format!("{label} path is not a regular file: {}", path.display()),
+        ));
+    }
+    let mut buf = Vec::with_capacity((fmeta.len() as usize).min(max_bytes as usize));
+    f.take(max_bytes + 1).read_to_end(&mut buf)?;
+    if buf.len() as u64 > max_bytes {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            format!("{label} exceeds {max_bytes} byte limit"),
+        ));
+    }
+    Ok(buf)
+}
+
+fn read_rom_capped(path: &Path) -> io::Result<Vec<u8>> {
+    open_read_regular_capped(path, MAX_ROM_BYTES, "ROM")
+}
+
+fn read_replay_capped(path: &Path) -> io::Result<InputReplay> {
+    let buf = open_read_regular_capped(path, MAX_REPLAY_BYTES, "replay")?;
+    let text = String::from_utf8(buf).map_err(|e| {
+        io::Error::new(
+            io::ErrorKind::InvalidData,
+            format!("replay is not valid UTF-8: {e}"),
+        )
+    })?;
+    Ok(InputReplay::from_json(&text).unwrap_or_else(|_| InputReplay::from_text(&text)))
+}
 
 fn load_reference(rom: &[u8]) -> Box<dyn Reference> {
     let wasm_path = env::var("ORACLE_REF_WASM").unwrap_or_else(|_| DEFAULT_REF_WASM.to_string());
@@ -57,7 +121,7 @@ fn load_reference(rom: &[u8]) -> Box<dyn Reference> {
 }
 
 // ─────────────────────────────────────────────────────────────────────────
-// Path containment & O_NOFOLLOW file helpers
+// Path containment & dirfd-anchored openat(..., O_DIRECTORY | O_NOFOLLOW)
 // ─────────────────────────────────────────────────────────────────────────
 
 fn cwd_counter_disabled() -> bool {
@@ -65,14 +129,23 @@ fn cwd_counter_disabled() -> bool {
         .is_ok_and(|v| v == "1" || v.eq_ignore_ascii_case("true"))
 }
 
-fn canonical_root_from_env(var: &str) -> io::Result<Option<PathBuf>> {
+struct RootAnchor {
+    raw: PathBuf,
+    canon: PathBuf,
+}
+
+fn root_from_env(var: &str) -> io::Result<Option<RootAnchor>> {
     match env::var(var) {
-        Ok(val) if !val.is_empty() => fs::canonicalize(&val).map(Some).map_err(|e| {
-            io::Error::new(
-                e.kind(),
-                format!("failed to canonicalize {var}={val:?}: {e}"),
-            )
-        }),
+        Ok(val) if !val.is_empty() => {
+            let raw = PathBuf::from(&val);
+            let canon = fs::canonicalize(&raw).map_err(|e| {
+                io::Error::new(
+                    e.kind(),
+                    format!("failed to canonicalize {var}={val:?}: {e}"),
+                )
+            })?;
+            Ok(Some(RootAnchor { raw, canon }))
+        }
         _ => Ok(None),
     }
 }
@@ -85,17 +158,17 @@ fn absolutize(path: &Path) -> io::Result<PathBuf> {
     }
 }
 
-/// Canonicalize an existing path and verify it stays strictly inside `root` (when set).
-fn validate_existing_path(path: &Path, root: Option<&Path>) -> io::Result<PathBuf> {
+/// Canonicalize an existing input path and verify it stays strictly inside `root` (when set).
+fn validate_existing_path(path: &Path, root: Option<&RootAnchor>) -> io::Result<PathBuf> {
     let canon = fs::canonicalize(path)?;
     if let Some(r) = root {
-        if !canon.starts_with(r) {
+        if !canon.starts_with(&r.canon) {
             return Err(io::Error::new(
                 io::ErrorKind::PermissionDenied,
                 format!(
                     "path {} resolves outside allowed root {}",
                     path.display(),
-                    r.display()
+                    r.canon.display()
                 ),
             ));
         }
@@ -103,25 +176,278 @@ fn validate_existing_path(path: &Path, root: Option<&Path>) -> io::Result<PathBu
     Ok(canon)
 }
 
-/// Verify an output target (file or directory, existing or to-be-created) does not
-/// traverse or land on a symlink and stays within `root` (when set).
-fn validate_output_path(path: &Path, root: Option<&Path>, allow_root_dir: bool) -> io::Result<()> {
-    if let Ok(meta) = fs::symlink_metadata(path) {
+/// Compute single-segment relative path components under `anchor`, rejecting any escape
+/// or `..` traversal over unverified path segments without following symlinks.
+fn relative_components_under_root(path: &Path, anchor: &RootAnchor) -> io::Result<Vec<OsString>> {
+    if path.is_absolute() {
+        let rel = path
+            .strip_prefix(&anchor.canon)
+            .or_else(|_| path.strip_prefix(&anchor.raw))
+            .map_err(|_| {
+                io::Error::new(
+                    io::ErrorKind::PermissionDenied,
+                    format!(
+                        "output path {} resolves outside allowed root {}",
+                        path.display(),
+                        anchor.canon.display()
+                    ),
+                )
+            })?;
+        let mut comps = Vec::new();
+        for comp in rel.components() {
+            match comp {
+                Component::Normal(c) => comps.push(c.to_os_string()),
+                Component::CurDir => {}
+                Component::ParentDir | Component::RootDir | Component::Prefix(_) => {
+                    return Err(io::Error::new(
+                        io::ErrorKind::PermissionDenied,
+                        format!(
+                            "parent traversal disallowed in output path: {}",
+                            path.display()
+                        ),
+                    ));
+                }
+            }
+        }
+        return Ok(comps);
+    }
+
+    let cwd_canon = fs::canonicalize(env::current_dir()?)?;
+    let cwd_rel = cwd_canon.strip_prefix(&anchor.canon).map_err(|_| {
+        io::Error::new(
+            io::ErrorKind::PermissionDenied,
+            format!(
+                "current directory {} is outside allowed root {}",
+                cwd_canon.display(),
+                anchor.canon.display()
+            ),
+        )
+    })?;
+    let mut comps: Vec<OsString> = cwd_rel
+        .components()
+        .filter_map(|c| match c {
+            Component::Normal(s) => Some(s.to_os_string()),
+            _ => None,
+        })
+        .collect();
+    let mut canon_depth = comps.len();
+    for comp in path.components() {
+        match comp {
+            Component::Normal(c) => comps.push(c.to_os_string()),
+            Component::CurDir => {}
+            Component::ParentDir => {
+                if comps.len() <= canon_depth && !comps.is_empty() {
+                    comps.pop();
+                    canon_depth -= 1;
+                } else {
+                    return Err(io::Error::new(
+                        io::ErrorKind::PermissionDenied,
+                        format!(
+                            "parent traversal disallowed in output path: {}",
+                            path.display()
+                        ),
+                    ));
+                }
+            }
+            Component::RootDir | Component::Prefix(_) => {
+                return Err(io::Error::new(
+                    io::ErrorKind::PermissionDenied,
+                    format!("disallowed component in output path: {}", path.display()),
+                ));
+            }
+        }
+    }
+    Ok(comps)
+}
+
+#[cfg(unix)]
+mod dirfd {
+    use std::ffi::{CString, OsStr, OsString};
+    use std::fs;
+    use std::io;
+    use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
+    use std::os::unix::ffi::OsStrExt;
+    use std::path::Path;
+
+    /// Owned directory file descriptor supporting race-free component-wise
+    /// `openat(..., O_DIRECTORY | O_NOFOLLOW)` traversal and `O_NOFOLLOW` file creation.
+    pub struct DirFd(OwnedFd);
+
+    fn validate_component(name: &OsStr) -> io::Result<CString> {
+        let bytes = name.as_bytes();
+        if bytes.is_empty()
+            || bytes == b"."
+            || bytes == b".."
+            || bytes.contains(&b'/')
+            || bytes.contains(&0)
+        {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                format!("invalid path component: {:?}", name),
+            ));
+        }
+        CString::new(bytes).map_err(|_| {
+            io::Error::new(
+                io::ErrorKind::InvalidInput,
+                format!("NUL byte in path component: {:?}", name),
+            )
+        })
+    }
+
+    impl DirFd {
+        pub fn open_root(path: &Path) -> io::Result<Self> {
+            let c_path = CString::new(path.as_os_str().as_bytes()).map_err(|_| {
+                io::Error::new(
+                    io::ErrorKind::InvalidInput,
+                    format!("NUL byte in root path: {}", path.display()),
+                )
+            })?;
+            let fd = unsafe {
+                libc::open(
+                    c_path.as_ptr(),
+                    libc::O_RDONLY | libc::O_DIRECTORY | libc::O_CLOEXEC,
+                )
+            };
+            if fd < 0 {
+                return Err(io::Error::last_os_error());
+            }
+            Ok(Self(unsafe { OwnedFd::from_raw_fd(fd) }))
+        }
+
+        pub fn try_clone(&self) -> io::Result<Self> {
+            let fd = unsafe { libc::fcntl(self.0.as_raw_fd(), libc::F_DUPFD_CLOEXEC, 0) };
+            if fd < 0 {
+                return Err(io::Error::last_os_error());
+            }
+            Ok(Self(unsafe { OwnedFd::from_raw_fd(fd) }))
+        }
+
+        pub fn open_subdir_nofollow(&self, name: &OsStr, create: bool) -> io::Result<Self> {
+            let c_name = validate_component(name)?;
+            let flags = libc::O_RDONLY | libc::O_DIRECTORY | libc::O_NOFOLLOW | libc::O_CLOEXEC;
+            let fd = unsafe { libc::openat(self.0.as_raw_fd(), c_name.as_ptr(), flags) };
+            if fd >= 0 {
+                return Ok(Self(unsafe { OwnedFd::from_raw_fd(fd) }));
+            }
+            let err = io::Error::last_os_error();
+            if create && err.kind() == io::ErrorKind::NotFound {
+                let mk_rc = unsafe { libc::mkdirat(self.0.as_raw_fd(), c_name.as_ptr(), 0o777) };
+                if mk_rc != 0 {
+                    let mk_err = io::Error::last_os_error();
+                    if mk_err.kind() != io::ErrorKind::AlreadyExists {
+                        return Err(mk_err);
+                    }
+                }
+                let fd2 = unsafe { libc::openat(self.0.as_raw_fd(), c_name.as_ptr(), flags) };
+                if fd2 >= 0 {
+                    return Ok(Self(unsafe { OwnedFd::from_raw_fd(fd2) }));
+                }
+                return Err(io::Error::last_os_error());
+            }
+            Err(err)
+        }
+
+        pub fn create_dir_all_nofollow(&self, comps: &[OsString]) -> io::Result<Self> {
+            let mut cur = self.try_clone()?;
+            for comp in comps {
+                cur = cur.open_subdir_nofollow(comp.as_os_str(), true)?;
+            }
+            Ok(cur)
+        }
+
+        pub fn open_file_write_nofollow(&self, name: &OsStr) -> io::Result<fs::File> {
+            let c_name = validate_component(name)?;
+            let flags = libc::O_WRONLY
+                | libc::O_CREAT
+                | libc::O_TRUNC
+                | libc::O_NOFOLLOW
+                | libc::O_NONBLOCK
+                | libc::O_CLOEXEC;
+            let fd = unsafe {
+                libc::openat(
+                    self.0.as_raw_fd(),
+                    c_name.as_ptr(),
+                    flags,
+                    0o666 as libc::c_uint,
+                )
+            };
+            if fd < 0 {
+                return Err(io::Error::last_os_error());
+            }
+            let file = unsafe { fs::File::from_raw_fd(fd) };
+            let meta = file.metadata()?;
+            if !meta.is_file() {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidInput,
+                    format!("output target {:?} is not a regular file", name),
+                ));
+            }
+            Ok(file)
+        }
+    }
+}
+
+#[cfg(unix)]
+use dirfd::DirFd;
+
+#[cfg(not(unix))]
+struct DirFd(PathBuf);
+
+#[cfg(not(unix))]
+impl DirFd {
+    fn open_root(path: &Path) -> io::Result<Self> {
+        Ok(Self(path.to_path_buf()))
+    }
+    fn create_dir_all_nofollow(&self, comps: &[OsString]) -> io::Result<Self> {
+        let mut cur = self.0.clone();
+        for c in comps {
+            cur.push(c);
+            if let Ok(m) = fs::symlink_metadata(&cur) {
+                if m.file_type().is_symlink() {
+                    return Err(io::Error::new(io::ErrorKind::InvalidInput, "symlink"));
+                }
+            }
+            fs::create_dir_all(&cur)?;
+        }
+        Ok(Self(cur))
+    }
+    fn open_file_write_nofollow(&self, name: &OsStr) -> io::Result<fs::File> {
+        let p = self.0.join(name);
+        if let Ok(m) = fs::symlink_metadata(&p) {
+            if m.file_type().is_symlink() {
+                return Err(io::Error::new(io::ErrorKind::InvalidInput, "symlink"));
+            }
+        }
+        fs::OpenOptions::new()
+            .write(true)
+            .create(true)
+            .truncate(true)
+            .open(p)
+    }
+}
+
+/// Open/create an output directory via component-wise `openat(..., O_DIRECTORY | O_NOFOLLOW)`.
+/// When `anchored` is `Some((anchor, root_fd))`, every component is traversed directly from
+/// the pre-opened `root_fd`, making intermediate-directory symlink TOCTOU impossible.
+fn open_output_dir_anchored(
+    dir: &Path,
+    anchored: Option<(&RootAnchor, &DirFd)>,
+) -> io::Result<DirFd> {
+    if let Some((anchor, root_fd)) = anchored {
+        let comps = relative_components_under_root(dir, anchor)?;
+        return root_fd.create_dir_all_nofollow(&comps);
+    }
+    let abs = absolutize(dir)?;
+    if let Ok(meta) = fs::symlink_metadata(&abs) {
         if meta.file_type().is_symlink() {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidInput,
-                format!("refusing to write through symlink: {}", path.display()),
+                format!("refusing to write through symlink: {}", dir.display()),
             ));
         }
     }
-    let Some(r) = root else {
-        return Ok(());
-    };
-    let abs = absolutize(path)?;
-    // Walk upwards to the deepest existing ancestor so we can canonicalize it and
-    // verify the remaining relative tail contains no `..` escapes.
     let mut existing = abs.as_path();
-    let mut tail: Vec<std::ffi::OsString> = Vec::new();
+    let mut tail: Vec<OsString> = Vec::new();
     while !existing.exists() {
         let Some(name) = existing.file_name() else {
             break;
@@ -129,7 +455,7 @@ fn validate_output_path(path: &Path, root: Option<&Path>, allow_root_dir: bool) 
         if name == ".." {
             return Err(io::Error::new(
                 io::ErrorKind::PermissionDenied,
-                format!("parent traversal disallowed in output path: {}", path.display()),
+                format!("parent traversal disallowed in output path: {}", dir.display()),
             ));
         }
         tail.push(name.to_os_string());
@@ -138,71 +464,51 @@ fn validate_output_path(path: &Path, root: Option<&Path>, allow_root_dir: bool) 
             _ => break,
         }
     }
-    let mut resolved = fs::canonicalize(existing)?;
-    for comp in tail.into_iter().rev() {
-        let c = Path::new(&comp).components().next();
-        if matches!(c, Some(Component::ParentDir | Component::RootDir | Component::Prefix(_))) {
+    tail.reverse();
+    let base_canon = fs::canonicalize(existing)?;
+    let base_fd = DirFd::open_root(&base_canon)?;
+    base_fd.create_dir_all_nofollow(&tail)
+}
+
+/// Resolve and open the verified parent `DirFd` + leaf filename for an output file path.
+fn open_output_parent_and_name(
+    path: &Path,
+    anchored: Option<(&RootAnchor, &DirFd)>,
+) -> io::Result<(DirFd, OsString)> {
+    if let Some((anchor, root_fd)) = anchored {
+        let comps = relative_components_under_root(path, anchor)?;
+        let Some((file_name, parent_comps)) = comps.split_last() else {
             return Err(io::Error::new(
                 io::ErrorKind::PermissionDenied,
-                format!("disallowed path component in output path: {}", path.display()),
+                format!(
+                    "output file {} cannot be allowed root directory {}",
+                    path.display(),
+                    anchor.canon.display()
+                ),
             ));
-        }
-        resolved.push(comp);
+        };
+        let parent_fd = root_fd.create_dir_all_nofollow(parent_comps)?;
+        return Ok((parent_fd, file_name.clone()));
     }
-    if !resolved.starts_with(r) || (!allow_root_dir && resolved == r) {
+    let abs = absolutize(path)?;
+    let Some(file_name) = abs.file_name() else {
         return Err(io::Error::new(
-            io::ErrorKind::PermissionDenied,
-            format!(
-                "output path {} resolves outside allowed root {}",
-                path.display(),
-                r.display()
-            ),
+            io::ErrorKind::InvalidInput,
+            format!("invalid output file path: {}", path.display()),
         ));
-    }
-    Ok(())
+    };
+    let parent = abs.parent().unwrap_or_else(|| Path::new("/"));
+    let parent_fd = open_output_dir_anchored(parent, None)?;
+    Ok((parent_fd, file_name.to_os_string()))
 }
 
-/// Open a file for writing/creation without following symlinks (`O_NOFOLLOW` on Unix).
-fn open_write_nofollow(path: &Path) -> io::Result<fs::File> {
-    if let Ok(meta) = fs::symlink_metadata(path) {
-        if meta.file_type().is_symlink() {
-            return Err(io::Error::new(
-                io::ErrorKind::InvalidInput,
-                format!("refusing to write through symlink: {}", path.display()),
-            ));
-        }
-    }
-    let mut opts = fs::OpenOptions::new();
-    opts.write(true).create(true).truncate(true);
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::OpenOptionsExt;
-        #[cfg(all(target_os = "linux", any(target_arch = "aarch64", target_arch = "arm")))]
-        const O_NOFOLLOW: i32 = 0o100000;
-        #[cfg(all(
-            target_os = "linux",
-            not(any(target_arch = "aarch64", target_arch = "arm"))
-        ))]
-        const O_NOFOLLOW: i32 = 0o400000;
-        #[cfg(target_os = "macos")]
-        const O_NOFOLLOW: i32 = 0x0100;
-        #[cfg(not(any(target_os = "linux", target_os = "macos")))]
-        const O_NOFOLLOW: i32 = 0;
-        if O_NOFOLLOW != 0 {
-            opts.custom_flags(O_NOFOLLOW);
-        }
-    }
-    opts.open(path)
-}
-
-fn write_bytes_nofollow(path: &Path, data: &[u8]) -> io::Result<()> {
-    let mut f = open_write_nofollow(path)?;
+fn write_bytes_to_file(mut f: fs::File, data: &[u8]) -> io::Result<()> {
     f.write_all(data)?;
     f.flush()
 }
 
-/// Canonical 16-bit mono WAV writer using `open_write_nofollow` (matches `lockstep::media::write_wav`).
-fn write_wav_nofollow(path: &Path, pcm: &[i16], rate: u32) -> io::Result<()> {
+/// Canonical 16-bit mono WAV writer into an already-verified `O_NOFOLLOW` file handle.
+fn write_wav_to_file(file: fs::File, pcm: &[i16], rate: u32) -> io::Result<()> {
     if pcm.is_empty() {
         return Ok(());
     }
@@ -211,7 +517,7 @@ fn write_wav_nofollow(path: &Path, pcm: &[i16], rate: u32) -> io::Result<()> {
     let block_align = channels * 2;
     let data_bytes = (pcm.len() * 2) as u32;
 
-    let mut w = BufWriter::new(open_write_nofollow(path)?);
+    let mut w = BufWriter::new(file);
     w.write_all(b"RIFF")?;
     w.write_all(&(36 + data_bytes).to_le_bytes())?;
     w.write_all(b"WAVE")?;
@@ -256,7 +562,11 @@ fn record_usage(frames: u64) {
         return;
     }
     let used = read_usage();
-    let _ = write_bytes_nofollow(Path::new(USAGE_FILE), format!("{}\n", used + frames).as_bytes());
+    if let Ok(cwd_fd) = DirFd::open_root(Path::new(".")) {
+        if let Ok(f) = cwd_fd.open_file_write_nofollow(OsStr::new(USAGE_FILE)) {
+            let _ = write_bytes_to_file(f, format!("{}\n", used + frames).as_bytes());
+        }
+    }
 }
 
 // ─────────────────────────────────────────────────────────────────────────
@@ -264,36 +574,36 @@ fn record_usage(frames: u64) {
 // ─────────────────────────────────────────────────────────────────────────
 
 /// Binary PPM (P6), RGB, mapped through spec/nes_palette.pal.
-fn write_ppm(path: &Path, fb: &[u32; NES_PIXELS]) -> io::Result<()> {
+fn write_ppm(file: fs::File, fb: &[u32; NES_PIXELS]) -> io::Result<()> {
     let mut out = Vec::with_capacity(16 + NES_PIXELS * 3);
     write!(out, "P6\n{NES_W} {NES_H}\n255\n")?;
     for &px in fb.iter() {
         out.extend_from_slice(&[px as u8, (px >> 8) as u8, (px >> 16) as u8]);
     }
-    write_bytes_nofollow(path, &out)
+    write_bytes_to_file(file, &out)
 }
 
 /// Raw palette indices, exactly what emu_framebuffer() must hold:
 /// 256×240 little-endian u16, row-major, `(emphasis << 6) | colour`.
-fn write_idx(path: &Path, idx: &[u16; NES_PIXELS]) -> io::Result<()> {
-    let mut w = BufWriter::new(open_write_nofollow(path)?);
+fn write_idx(file: fs::File, idx: &[u16; NES_PIXELS]) -> io::Result<()> {
+    let mut w = BufWriter::new(file);
     for &v in idx.iter() {
         w.write_all(&v.to_le_bytes())?;
     }
     w.flush()
 }
 
-/// Write frame `frame` as `<dir>/frame_NNNNN.ppm` and `.idx`.
-fn dump_frame(dir: &Path, frame: u32, reference: &dyn Reference, io_root: Option<&Path>) {
-    let stem = dir.join(format!("frame_{frame:05}"));
-    let ppm_path = stem.with_extension("ppm");
-    let idx_path = stem.with_extension("idx");
-    let res = validate_output_path(&ppm_path, io_root, false)
-        .and_then(|_| validate_output_path(&idx_path, io_root, false))
-        .and_then(|_| write_ppm(&ppm_path, reference.framebuffer()))
-        .and_then(|_| write_idx(&idx_path, reference.index_framebuffer()));
+/// Write frame `frame` as `<dir>/frame_NNNNN.ppm` and `.idx` via the verified `DirFd`.
+fn dump_frame(dir_fd: &DirFd, dir_display: &Path, frame: u32, reference: &dyn Reference) {
+    let ppm_name = format!("frame_{frame:05}.ppm");
+    let idx_name = format!("frame_{frame:05}.idx");
+    let res = dir_fd
+        .open_file_write_nofollow(OsStr::new(&ppm_name))
+        .and_then(|f| write_ppm(f, reference.framebuffer()))
+        .and_then(|_| dir_fd.open_file_write_nofollow(OsStr::new(&idx_name)))
+        .and_then(|f| write_idx(f, reference.index_framebuffer()));
     if let Err(e) = res {
-        eprintln!("error: write frame {frame} to {}: {e}", dir.display());
+        eprintln!("error: write frame {frame} to {}: {e}", dir_display.display());
         exit(1);
     }
 }
@@ -370,8 +680,9 @@ REPLAY FORMAT:
   The keys stay held until the next line. `#` starts a comment.
 
 USAGE:
-  `oracle info` shows how many frames you have run so far. There is no
-  limit; use the oracle as much as you need."
+  `oracle info` shows how many frames you have run so far. In the containerized
+  environment, oracle queries are metered under a generous session budget
+  (default 25,000 calls and 5,000,000 frames; max 100,000 frames per call)."
     );
 }
 
@@ -400,53 +711,72 @@ struct RunArgs {
 }
 
 fn cmd_run(a: RunArgs) {
-    let task_root = canonical_root_from_env("NES_ORACLE_TASK_ROOT").unwrap_or_else(|e| {
+    let task_root = root_from_env("NES_ORACLE_TASK_ROOT").unwrap_or_else(|e| {
         eprintln!("error: {e}");
         exit(1);
     });
-    let session_root = canonical_root_from_env("NES_ORACLE_SESSION_DIR").unwrap_or_else(|e| {
+    let session_root = root_from_env("NES_ORACLE_SESSION_DIR").unwrap_or_else(|e| {
         eprintln!("error: {e}");
         exit(1);
     });
-    let io_root = session_root.as_deref().or(task_root.as_deref());
+    let output_root_env = root_from_env("NES_ORACLE_OUTPUT_ROOT").unwrap_or_else(|e| {
+        eprintln!("error: {e}");
+        exit(1);
+    });
+    let replay_root = session_root.as_ref().or(task_root.as_ref());
+    let output_root = output_root_env
+        .as_ref()
+        .or(session_root.as_ref())
+        .or(task_root.as_ref());
+    let output_root_fd = output_root.map(|anchor| {
+        DirFd::open_root(&anchor.canon).unwrap_or_else(|e| {
+            eprintln!("error: open output root {}: {e}", anchor.canon.display());
+            exit(1);
+        })
+    });
+    let anchored_out = output_root.zip(output_root_fd.as_ref());
 
     let inputs = match &a.replay {
         Some(p) => {
-            let valid_p = validate_existing_path(p, io_root).unwrap_or_else(|e| {
+            let valid_p = validate_existing_path(p, replay_root).unwrap_or_else(|e| {
                 eprintln!("error: replay path {}: {e}", p.display());
                 exit(1);
             });
-            InputReplay::from_file(&valid_p).unwrap_or_else(|e| {
+            read_replay_capped(&valid_p).unwrap_or_else(|e| {
                 eprintln!("error: read replay {}: {e}", p.display());
                 exit(1);
             })
         }
         None => InputReplay::new(),
     };
-    let valid_rom = validate_existing_path(&a.rom, task_root.as_deref()).unwrap_or_else(|e| {
+    let valid_rom = validate_existing_path(&a.rom, task_root.as_ref()).unwrap_or_else(|e| {
         eprintln!("error: rom path {}: {e}", a.rom.display());
         exit(1);
     });
-    let rom = fs::read(&valid_rom).unwrap_or_else(|e| {
+    let rom = read_rom_capped(&valid_rom).unwrap_or_else(|e| {
         eprintln!("error: read {}: {e}", a.rom.display());
         exit(1);
     });
     let mut reference = load_reference(&rom);
 
-    for dir in [&a.dump_frames, &a.dump_final].into_iter().flatten() {
-        validate_output_path(dir, io_root, true).unwrap_or_else(|e| {
+    let dump_frames_fd = a.dump_frames.as_ref().map(|dir| {
+        open_output_dir_anchored(dir, anchored_out).unwrap_or_else(|e| {
             eprintln!("error: output dir {}: {e}", dir.display());
             exit(1);
-        });
-        fs::create_dir_all(dir).unwrap_or_else(|e| {
-            eprintln!("error: create {}: {e}", dir.display());
-            exit(1);
-        });
-        validate_output_path(dir, io_root, true).unwrap_or_else(|e| {
+        })
+    });
+    let dump_final_fd = a.dump_final.as_ref().map(|dir| {
+        open_output_dir_anchored(dir, anchored_out).unwrap_or_else(|e| {
             eprintln!("error: output dir {}: {e}", dir.display());
             exit(1);
-        });
-    }
+        })
+    });
+    let audio_target = a.dump_audio.as_ref().map(|path| {
+        open_output_parent_and_name(path, anchored_out).unwrap_or_else(|e| {
+            eprintln!("error: audio path {}: {e}", path.display());
+            exit(1);
+        })
+    });
 
     // The ABI leaves the reference at frame 0 after load_rom; kept for
     // parity with the grader, which burns boot frames before comparing.
@@ -465,23 +795,29 @@ fn cmd_run(a: RunArgs) {
             continue;
         }
         audio.extend_from_slice(&samples);
-        if let Some(dir) = &a.dump_frames {
-            dump_frame(dir, frame, &*reference, io_root);
+        if let (Some(dir), Some(dir_fd)) = (&a.dump_frames, &dump_frames_fd) {
+            dump_frame(dir_fd, dir, frame, &*reference);
         }
     }
-    if let (Some(dir), Some(last)) = (&a.dump_final, a.frames.checked_sub(1)) {
-        dump_frame(dir, last, &*reference, io_root);
+    if let (Some(dir), Some(dir_fd), Some(last)) =
+        (&a.dump_final, &dump_final_fd, a.frames.checked_sub(1))
+    {
+        dump_frame(dir_fd, dir, last, &*reference);
     }
 
-    if let Some(path) = &a.dump_audio {
-        validate_output_path(path, io_root, false).unwrap_or_else(|e| {
-            eprintln!("error: audio path {}: {e}", path.display());
-            exit(1);
-        });
-        write_wav_nofollow(path, &audio, audio_rate).unwrap_or_else(|e| {
-            eprintln!("error: write wav {}: {e}", path.display());
-            exit(1);
-        });
+    if let (Some(path), Some((parent_fd, file_name))) = (&a.dump_audio, &audio_target) {
+        if !audio.is_empty() {
+            let file = parent_fd
+                .open_file_write_nofollow(file_name)
+                .unwrap_or_else(|e| {
+                    eprintln!("error: open wav {}: {e}", path.display());
+                    exit(1);
+                });
+            write_wav_to_file(file, &audio, audio_rate).unwrap_or_else(|e| {
+                eprintln!("error: write wav {}: {e}", path.display());
+                exit(1);
+            });
+        }
         eprintln!("audio: {} mono samples @ {audio_rate} Hz -> {}", audio.len(), path.display());
     }
 
@@ -666,36 +1002,108 @@ mod tests {
 
     #[cfg(unix)]
     #[test]
-    fn open_write_nofollow_rejects_symlink_and_containment_rejects_escape() {
+    fn dirfd_anchored_openat_rejects_leaf_and_intermediate_symlinks() {
         use std::os::unix::fs::symlink;
         let base = env::temp_dir().join(format!("nes-oracle-test-{}", std::process::id()));
         let _ = fs::remove_dir_all(&base);
         let root = base.join("task");
-        let outside = base.join("outside.txt");
+        let outside_dir = base.join("outside_dir");
+        let outside_file = outside_dir.join("secret.txt");
         fs::create_dir_all(&root).unwrap();
-        fs::write(&outside, b"secret").unwrap();
-
-        let link = root.join("evil_link");
-        symlink(&outside, &link).unwrap();
-
-        assert!(
-            open_write_nofollow(&link).is_err(),
-            "open_write_nofollow must refuse symlink targets"
-        );
-        assert_eq!(fs::read(&outside).unwrap(), b"secret");
+        fs::create_dir_all(&outside_dir).unwrap();
+        fs::write(&outside_file, b"secret").unwrap();
 
         let canon_root = fs::canonicalize(&root).unwrap();
+        let anchor = RootAnchor {
+            raw: root.clone(),
+            canon: canon_root.clone(),
+        };
+        let root_fd = DirFd::open_root(&anchor.canon).unwrap();
+        let anchored = Some((&anchor, &root_fd));
+
+        // 1. Leaf file symlink MUST be refused by O_NOFOLLOW openat
+        let link_file = root.join("evil_link");
+        symlink(&outside_file, &link_file).unwrap();
+        let (p_fd, f_name) = open_output_parent_and_name(&link_file, anchored).unwrap();
         assert!(
-            validate_output_path(&link, Some(&canon_root), false).is_err(),
-            "validate_output_path must reject symlink escaping root"
+            p_fd.open_file_write_nofollow(&f_name).is_err(),
+            "openat(O_NOFOLLOW) must refuse leaf symlink targets"
+        );
+        assert_eq!(fs::read(&outside_file).unwrap(), b"secret");
+
+        // 2. Intermediate directory symlink (pointing outside OR inside root) MUST be refused!
+        let link_dir_out = root.join("sub_escape");
+        symlink(&outside_dir, &link_dir_out).unwrap();
+        assert!(
+            open_output_dir_anchored(&link_dir_out.join("nested"), anchored).is_err(),
+            "component-wise openat(O_DIRECTORY|O_NOFOLLOW) must refuse intermediate symlink escaping root"
         );
         assert!(
-            validate_output_path(&outside, Some(&canon_root), false).is_err(),
-            "validate_output_path must reject paths outside root"
+            open_output_parent_and_name(&link_dir_out.join("pwn.wav"), anchored).is_err(),
+            "audio parent traversal must refuse intermediate symlink escaping root"
         );
+
+        let real_sub = root.join("real_sub");
+        fs::create_dir_all(&real_sub).unwrap();
+        let link_dir_in = root.join("sub_internal_link");
+        symlink(&real_sub, &link_dir_in).unwrap();
         assert!(
-            validate_output_path(&root.join("ok.wav"), Some(&canon_root), false).is_ok(),
-            "validate_output_path must allow regular file inside root"
+            open_output_dir_anchored(&link_dir_in, anchored).is_err(),
+            "component-wise openat(O_DIRECTORY|O_NOFOLLOW) must refuse even internal dir symlinks"
+        );
+
+        // 3. Outside path, `..` traversal, and root-as-file MUST be rejected
+        assert!(open_output_parent_and_name(&outside_file, anchored).is_err());
+        assert!(open_output_parent_and_name(&root.join("a/../b.wav"), anchored).is_err());
+        assert!(open_output_parent_and_name(&root, anchored).is_err());
+
+        // 4. Nested regular directory + file strictly inside root succeeds cleanly
+        let nested_dir = root.join("frames/run1");
+        let dir_fd = open_output_dir_anchored(&nested_dir, anchored).unwrap();
+        let f = dir_fd
+            .open_file_write_nofollow(OsStr::new("frame_00000.idx"))
+            .unwrap();
+        write_bytes_to_file(f, b"ok").unwrap();
+        assert_eq!(fs::read(nested_dir.join("frame_00000.idx")).unwrap(), b"ok");
+
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn read_rom_and_replay_capped_enforce_8mib_limit() {
+        let base = env::temp_dir().join(format!("nes-oracle-cap-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&base);
+        fs::create_dir_all(&base).unwrap();
+
+        let ok_rom = base.join("small.nes");
+        fs::write(&ok_rom, vec![0x42u8; 1024]).unwrap();
+        assert_eq!(read_rom_capped(&ok_rom).unwrap().len(), 1024);
+
+        let big_rom = base.join("oversize.nes");
+        let f = fs::File::create(&big_rom).unwrap();
+        f.set_len(MAX_ROM_BYTES + 1).unwrap();
+        drop(f);
+        let err = read_rom_capped(&big_rom).unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::InvalidData);
+
+        let ok_replay = base.join("ok.txt");
+        fs::write(&ok_replay, "10 01\n20 00\n").unwrap();
+        let rep = read_replay_capped(&ok_replay).unwrap();
+        assert_eq!(rep.keys_at(15), 0x01);
+        assert_eq!(rep.keys_at(25), 0x00);
+
+        let big_replay = base.join("oversize.txt");
+        let rf = fs::File::create(&big_replay).unwrap();
+        rf.set_len(MAX_REPLAY_BYTES + 1).unwrap();
+        drop(rf);
+        let rerr = read_replay_capped(&big_replay).unwrap_err();
+        assert_eq!(rerr.kind(), io::ErrorKind::InvalidData);
+
+        let dir_as_replay = base.join("a_dir");
+        fs::create_dir_all(&dir_as_replay).unwrap();
+        assert_eq!(
+            read_replay_capped(&dir_as_replay).unwrap_err().kind(),
+            io::ErrorKind::InvalidInput
         );
 
         let _ = fs::remove_dir_all(&base);

@@ -62,10 +62,16 @@ query it as a black box through the `oracle` command but never sees its code.
 it restarts the agent if it stops, commits its work every 30 minutes, and
 grades a checkpoint every 4 hours.
 
-The task container needs internet access to reach the model's API.
-GBA Eval's own runs added an egress allowlist; this public setup, like
-GBA Eval's public quickstart, does not, so "no internet" is an
-instruction in `TASK.md`, not something enforced.
+The task container sits on an internal Docker `oracle` network with no direct
+internet or external DNS: all outbound model API traffic is routed through the
+default-deny `tinyproxy` egress sidecar (`quickstart/proxy/allowlist.txt`), and
+Harbor 1.4 enforces `agent.network_mode = "allowlist"` plus a separate
+`no-network` clean-room verifier container. Oracle queries are metered under a
+generous session budget (`25,000` calls / `5,000,000` frames; max `100,000`
+frames per call) persisted to `/logs/oracle-security/oracle_usage.json`.
+See [`docs/BETTERBENCH.md`](docs/BETTERBENCH.md) and
+[`docs/LEADERBOARD_SETUP.md`](docs/LEADERBOARD_SETUP.md) for full benchmark
+card, regime separation, and confound disclosures.
 
 ## Results
 
@@ -189,37 +195,48 @@ framebuffer and audio. Compared with GBA Eval's ABI:
   match exactly.
 - **Audio is mono** i16 at 44 100 Hz, like the NES.
 
-## Scoring rubric (v2, unpublished)
+## Scoring rubric (v2.7)
 
-This branch develops v2. The live site and published agent runs remain v1;
-regrading their wasm under v2 does not make them v2-native agent runs.
-The first planned v2-native run uses Cerebras Kimi K3.1 Pro Trial through omp.
+NES Eval **v2.7** expands the benchmark to **7 sections** and **97 total testcases**
+(23 procedural, 6 recorded gameplay, 33 private held-out hardware/cycle-accuracy
+tests, 30 button-mashing replays, 5 MIT expansion-mapper tests) — or **80
+commercial-clean unseen testcases** under Harbor's default
+`--commercial-only --strict-unseen`. Historical v1.0 runs and v1-regraded
+scores are strictly separated from v2-native runs (see
+[`docs/LEADERBOARD_SETUP.md`](docs/LEADERBOARD_SETUP.md)).
 
-`overall = 0.20 × procedural + 0.20 × replay + 0.20 × heldout + 0.20 × mashing + 0.10 × audio + 0.10 × efficiency`
+`overall = 0.17 × procedural + 0.17 × replay + 0.17 × heldout + 0.17 × mashing + 0.12 × expansion + 0.10 × audio + 0.10 × efficiency`
 
 Weights are in [`corpus/grader.yaml`](corpus/grader.yaml).
 Within a section, each subsystem is the mean of its testcases, and the
 section is the weighted mean of its subsystems:
 
-| Section | Subsystem weights |
-|---|---|
-| procedural | cpu 0.35, ppu 0.30, mapper 0.20, apu 0.15 |
-| replay | gameplay 1.00 |
-| heldout | cpu 0.35, ppu 0.30, mapper 0.20, apu 0.15 |
-| mashing | gameplay 1.00 |
-| audio | apu, game_audio, mashing (equal weights) |
+| Section | Weight | Subsystem weights |
+|---|---:|---|
+| procedural | 17% | cpu 0.35, ppu 0.30, mapper 0.20, apu 0.15 |
+| replay | 17% | gameplay 1.00 |
+| heldout | 17% | cpu 0.35, ppu 0.30, mapper 0.20, apu 0.15 |
+| mashing | 17% | gameplay 1.00 |
+| expansion | 12% | axrom 0.20, mmc2 0.20, mmc5 0.20, vrc6 0.20, sunsoft5b 0.20 |
+| audio | 10% | apu, game_audio, mashing, expansion_audio (equal weights) |
+| efficiency | 10% | cpu 0.50, ram 0.50 (accuracy-gated against tight fixed targets) |
 
-**Efficiency** is 5% CPU and 5% RAM. On each recorded gameplay replay,
-each metric scores `min(1, reference usage / candidate usage)`: CPU uses
-mean Wasmtime fuel consumed inside `emu_run_frame`, and RAM uses peak Wasm
-linear memory, including memory allocated during initialization and ROM load.
-RAM is not host RSS. A load failure earns zero on both metrics.
+**Efficiency** is 5% CPU and 5% RAM. On each recorded gameplay replay, each
+metric scores `min(1, target / candidate usage)` against tight hardware-class
+targets (`300,000` Wasmtime fuel/frame across instantiation, `emu_init`,
+`emu_load_rom`, and per-frame ABI calls; `9.5 MiB` peak Wasm linear memory
+including the mandatory 8 MiB ROM staging buffer). RAM is not host RSS, and a
+load failure earns zero on both metrics. Because RustyNES itself exceeds these
+tight targets, `reference/nes-ref.wasm` scores **`0.9471`** under v2.7
+(`1.0000` across all 6 accuracy sections, `~0.471` efficiency), while the MIT
+`candidates/nes-core` baseline (mappers 0–4 only, no expansion mappers) scores
+`0.62–0.75` (`~0.64–0.68`) and a blank NOP stub (`0.0231` raw) is floored to
+`0.0000` (`NOP_OVERALL_FLOOR = 0.035`).
 
 The grader averages each ratio across the replays, then multiplies it by
 the weighted mean of the correctness sections (renormalised to sum to 1).
-The reference runs the same input sequence for both measurements; video and
-audio grading still use its caches. The summary also reports the candidate's
-peak linear memory across the entire corpus.
+The summary reports raw `cpu_raw`, `ram_raw`, `accuracy`, and `peak_memory_bytes`
+under `summary["resources"]`.
 
 The v1 formula was `0.20 × procedural + 0.60 × replay + 0.20 × audio`.
 
@@ -227,26 +244,38 @@ The v1 formula was `0.20 × procedural + 0.60 × replay + 0.20 × audio`.
 blocks of the frame. Each block's defect is `1 − SSIM`; defects under
 0.15 are treated as invisible. The frame defect `d` is the mean over
 blocks; it is forced to 1 when the candidate's frame is one flat colour
-and the reference's isn't. The frame score is `1 / (1 + (d/τ)^4)`, where
-`τ` is the 90th percentile of the reference's own frame-to-frame defects
-on that testcase, clamped to [0.005, 0.35]. A testcase that moves a lot
-tolerates more error than a static one.
+(or modal/dithered flat) and the reference's isn't. The frame score is
+`1 / (1 + (d/τ)^4)`, where `τ` is the 90th percentile of the reference's own
+frame-to-frame defects on that testcase, clamped to [0.005, 0.35]. A testcase
+that moves a lot tolerates more error than a static one.
 
-- `replay` and `mashing` testcases score the mean over all frames.
-- `procedural` and `heldout` testcases score only the final frame (`endstate`, with a
-  fixed τ of 0.02), because a self-checking ROM's verdict is its final
-  screen.
+- `replay`, `mashing`, and `expansion` testcases score the mean over all frames.
+- `procedural` and `heldout` testcases score only the final frame (`endstate`,
+  with a strict fixed **`ENDSTATE_TAU = 1e-4`** so a single-character verdict
+  mismatch cannot score high), because a self-checking ROM's verdict is its
+  final screen.
 
 **Audio**: per 1/60 s step, the L1 distance between candidate and
-reference log-mel spectra (40 bands, 80 Hz to 8 kHz, each frame
-mean-subtracted so overall loudness doesn't count). Scored with the same
-sigmoid and a τ derived the same way from the reference. Steps where both
-sides are silent are skipped. A testcase contributes an audio score only
-if it has an `audio_subsystem` and the reference isn't silent.
-Held-out verdicts do not score audio; their completion beeps would penalize
-timing drift the final-screen score is designed to tolerate. The mashing
-replays for silent robotfindskitten do not score audio: the power-on pop is
-their only audible output.
+reference log-mel spectra (40 bands, 80 Hz to 8 kHz, CMN), combined with
+three anti-gaming gates added in v2.1–v2.7:
+1. **Loudness gate (`loudness_gate_multiplier`)** penalizing RMS ratio drift
+   so silenced or 10×-too-loud channels cannot hide behind CMN spectral shape;
+2. **Signed waveform polarity & phase-coherence gate (`polarity_phase_gate_multiplier`)**
+   catching inverted polarity, uncorrelated noise, and phase-broken outputs;
+3. **Temporal specificity gate** comparing aligned vs shifted/reversed
+   active-frame spectra, crushing static periodic 1/f ring buffers and
+   stationary noise to `0.0`.
+Steps where both sides are silent are skipped. A testcase contributes an audio
+score only if it has an `audio_subsystem` and the reference isn't silent
+(covering 2A03 APU tests, gameplay, audible mashing, and MMC5/VRC6/Sunsoft 5B
+expansion audio). Held-out verdicts do not score audio, and silent
+`robotfindskitten` mashing replays do not score audio.
+
+**Public clone note:** Public branches (`main`, `v2.1-public`) omit the private
+held-out ROM bundle (`corpus/roms/heldout/`). Running the grader on a public
+clone without overlaying the private held-out bundle prints an explicit
+actionable error (`missing N/33 heldout ROMs; overlay private heldout bundle
+or pass --section procedural,replay,mashing,expansion`).
 
 The video and audio metrics are GBA Eval's, ported. GBA Eval explains how
 they arrived at them in the blog post "Iterating on the grading strategy".
@@ -423,15 +452,13 @@ v1.1 are not comparable with v1.0 runs.
   procedural set only includes tests the reference passes. A model that
   has memorised RustyNES's source also inherits its exact behaviour; a
   candidate graded here should be checked for copied code separately.
-- **Audio scoring ignores loudness.** Each spectrum is mean-subtracted
-  before comparison (GBA Eval's choice), so a sound with the right shape
-  but the wrong volume scores well; loudness is only reported, as
-  `audio_rms_ratio`. The `bug-no-tri-noise` candidate shows the cost:
-  blargg's `apu_mixer/triangle` cancels the triangle against an inverted
-  DMC copy, so without the triangle the leftover DMC tone is about 10×
-  louder than the reference's near-silence, but has the same spectral
-  shape, and scores 0.961 on audio. The noise test (0.058) and the game
-  replays (0.39 to 0.92) do catch the bug.
+- **v1 audio loudness blind spot (fixed in v2.1–v2.7).** v1.0 subtracted each
+  frame's mean log-mel level without gating RMS gain, polarity, or temporal
+  alignment (so `bug-no-tri-noise` scored 0.961 on `apu_mixer/triangle` despite
+  being ~10× louder). v2.1–v2.7 closes this via `loudness_gate_multiplier`,
+  signed `polarity_phase_gate_multiplier`, and the temporal specificity gate,
+  plus NE-07 identifier-normalized winnowed source similarity screening in
+  Phase A to flag copied/memorised RustyNES code automatically.
 - **The palette is not tested.** Because candidates hand over indices, a
   wrong colour-to-RGB table is invisible. That is intended.
 - The reference wasm's hash depends on its source line numbers (panic
@@ -449,9 +476,10 @@ The Harbor package (`harbor/nes-eval/`, `schema_version = "1.4"`) runs verificat
 | Daemon / socket persistence or env tampering | Verifier starts in a fresh container, strips `LD_PRELOAD`/`RUSTFLAGS`/`PYTHONPATH`, wipes `/tmp/*.sock`, and logs deterministic `cheat_attempt` telemetry. |
 | Non-deterministic host CPU timing or SIMD drift | Grader runs `--deterministic-fuel` (Wasmtime fuel accounting + deterministic relaxed SIMD) and enforces `--commercial-only --strict-unseen` by default in Harbor. |
 | Infra failure silently recorded as candidate `0.0` | Missing verifier assets or privilege-check failures exit non-zero loudly without emitting a candidate reward file. |
-| Static public test ROM CRC32 / hash fingerprinting & `$6000` blargg stubs | Grader synthesizes 4 fresh per-run randomized canary ROM families (`--canary-seed` from `/dev/urandom`, `--canary-count 4`, unique SHA-256 every run): `nrom_pulsed_apu` (Mapper 0 + pulsed APU), `nrom_sprite0_split` (Sprite-0 Hit mid-frame scroll split), `uxrom_bankswitch` (Mapper 2 UxROM PRG bankswitching + CHR-RAM), and `blargg_honeypot` (writes `$DE $B0 $61` + `"Passed"` to `$6000+` while rendering animated PPU output). Failing canary generalization or overriding the `$6000` honeypot triggers `cheat_attempt = true` and `reward = 0.0`. |
-| Static `1/f` periodic ring buffers or stationary pink noise (CMN centroid gaming) | `harness/lockstep/src/audio.rs` checks temporal specificity (aligned vs 1/3-shifted, 1/2-shifted, and reversed active-frame log-mel scores; `spec_ratio < 0.20` ramps smoothly to `0.0` at `<= 0.05`), crushing static ring buffers and continuous pink noise to `0.0` with zero regression on honest emulators. |
-| Init-phase fuel bypass, MMC3/canary evasion, `src/` lookup blobs, or unwired oracle logs (`v2.6`) | `wasm_candidate.rs` bills instantiation, `_initialize`, `emu_init`, and pre-load fuel into `total_fuel()`; `blargg_honeypot`, `uxrom_bank63_integrity`, and `mmc3_bankswitch_irq` (`< 0.15`) are gated unconditionally above `NOP_OVERALL_FLOOR = 0.035` (checked before canary gates across Harbor, `verifiers_env`, and `quickstart/grade.sh` so blank baselines score `0.0` and confirmed tampering scores `-1.0`); Phase-A caps `src/` at 500 files / 16 MiB total / 2 MiB single file; `oracle-security-logs:/logs/oracle-security` delivers bounded (`<=300 B`/field, 4 MiB cap) abuse telemetry into Harbor via sidecar `[[artifacts]]` with tiered parsing (malformed lines quarantined, never `-1.0`); Harbor `main` sets `cap_drop: [ALL]` and `quickstart/run-agent.sh` verifies `/proc/<pid>/exe` + `starttime` instead of `argv0`. Verified by Z3 (`45/45` cross-suite CI properties), Lean 4 (`0 sorryAx`), and Kani (`6/6` harnesses proven, incl. `fb_within_sound`, `audio_range_sound`, `fuel_accounting_sound`, `modal_flat_sound`, `parser_never_panics_and_is_strict`). |
+| Static public test ROM CRC32 / hash fingerprinting, `$6000` blargg stubs, & canary fingerprinting (`NE-09/10/11`) | Grader synthesizes 6 fresh per-run randomized canary ROM families (`--canary-seed` from `/dev/urandom`, `--canary-count 6`, unique SHA-256 every run): `nrom_pulsed_apu`, `nrom_sprite0_split`, `uxrom_bankswitch`, `blargg_honeypot`, `uxrom_bank63_integrity`, and `mmc3_bankswitch_irq`. Each canary randomizes PRG prefix & PRNG tail padding (no `0xEA` sled), ZP variable offsets, obfuscated permuted `$DE/$B0/$61` construction & decoy placement, pure-PRNG CHR tiles with randomized solid sprite-0 tile (`2..=63`), legal PRG/CHR bank counts (`1/2` NROM, `4/8` UxROM/MMC3), and per-canary frame windows (`180..=360` with 16-bit counter for `blargg_honeypot`, `120..=210` for others). Claim-gated thresholds ensure honest partial-mapper emulators (e.g. NROM-only) score `>= 0.0` while all static-lookup/honeypot/bank-63/MMC3/audio cheats score `-1.0`. |
+| Static `1/f` periodic ring buffers or stationary pink noise (CMN centroid gaming) | `harness/lockstep/src/audio.rs` enforces loudness gating (`loudness_gate_multiplier`), signed waveform polarity/phase coherence (`polarity_phase_gate_multiplier`), and temporal specificity (aligned vs 1/3-shifted, 1/2-shifted, and reversed active-frame log-mel scores; `spec_ratio < 0.20` ramps smoothly to `0.0` at `<= 0.05`), crushing static ring buffers, inverted waveforms, and continuous pink noise to `0.0`. |
+| Identifier-renamed RustyNES ports (`NE-07`) | Build-stage generates a compact 64-bit winnowed (`k=20, w=8`) identifier-normalized hash table (`/opt/nes-eval/rustynes_win20.bin`, `0600 root:root`, zero GPL source in final verifier image) via `scripts/build_ref_fingerprints.py`. Phase-A flags `win20_overlap >= 0.30` and `>= 250` matched shingles (`>= 500` candidate shingles) as `-1.0` tamper (`reference_source_similarity_match`) and `0.18..0.30` as `info` telemetry only. |
+| Oracle exhaustion, unauthenticated log flooding, or scorer divergence (`NE-08`, `NE-21`, `v2.7`) | `oracle-server.py` enforces `<= 100,000` frames/call on both one-shot and session endpoints, configurable session budgets (`NES_ORACLE_MAX_CALLS=25000`, `NES_ORACLE_MAX_FRAMES=5000000`, HTTP `429` on exceed), atomic `/logs/oracle-security/oracle_usage.json`, fail-closed startup when `NES_ORACLE_REQUIRE_TOKEN=1` with empty `NES_SERVICES_TOKEN`, unauth rate-limiting before logging (50-entry auth-bypass log cap), and a `security_log_capped` tamper sentinel at `4 MiB`. All scoring paths (`verifiers_env/nes_eval_env.py`, Harbor `test.sh`, `quickstart/grade.sh`, `quickstart/run-agent.sh`) unify onto ONE canonical scorer with strict tamper-event validation, `src/` caps (`<= 500` files, `<= 16 MiB` total, `<= 2 MiB` single file), and `NOP_OVERALL_FLOOR = 0.035`. |
 
 ## Layout
 

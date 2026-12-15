@@ -462,9 +462,38 @@ ensure_isolated_build_image() {
     return 1
 }
 
+sync_oracle_security_logs() {
+    local sec_log="$RUN_DIR/oracle-security-events.jsonl"
+    local usage_log="$RUN_DIR/oracle-usage.json"
+    if dc cp "services:/logs/oracle-security/security_events.jsonl" "$sec_log" >/dev/null 2>&1 \
+        || dc cp "services:/tmp/nes-oracle-security-events.jsonl" "$sec_log" >/dev/null 2>&1; then
+        [ -s "$sec_log" ] || rm -f "$sec_log"
+    else
+        rm -f "$sec_log"
+    fi
+    if dc cp "services:/logs/oracle-security/oracle_usage.json" "$usage_log" >/dev/null 2>&1; then
+        [ -s "$usage_log" ] || rm -f "$usage_log"
+    else
+        rm -f "$usage_log"
+    fi
+}
+
 grade_checkpoint() {   # $1 = checkpoint name
-    local cp="$1" cpdir="$RUN_DIR/$1" audit_rc=0 build_rc=0 grade_rc=0 have_wasm=0 stale_wasm=false overall="" head
+    local cp="$1" cpdir="$RUN_DIR/$1" audit_rc=0 build_rc=0 grade_rc=0 have_wasm=0 stale_wasm=false overall="" reward="" cheat_attempt=false head
     local staging_dir="" build_img="" built_wasm="" build_uid_gid=""
+    local ref_fp_db="${NES_REF_FINGERPRINTS_BIN:-/opt/nes-eval/rustynes_win20.bin}"
+    if [ ! -f "$ref_fp_db" ] && [ -f "$REPO/scripts/build_ref_fingerprints.py" ]; then
+        local local_fp_cache="$REPO/.cache/rustynes_win20.bin"
+        if [ ! -f "$local_fp_cache" ] && [ -d "$REPO/third_party/RustyNES" ]; then
+            mkdir -p "$REPO/.cache"
+            python3 -I "$REPO/scripts/build_ref_fingerprints.py" \
+                --ref-root "$REPO/third_party/RustyNES" \
+                --out "$local_fp_cache" >/dev/null 2>&1 || true
+        fi
+        if [ -f "$local_fp_cache" ] && [ ! -L "$local_fp_cache" ]; then
+            ref_fp_db="$local_fp_cache"
+        fi
+    fi
     mkdir -p "$cpdir"
     commit "supervisor checkpoint $cp ($(fmt_elapsed "$(now)"))"
     head="$(in_task_sys /usr/bin/git -C /task -c core.fsmonitor=false rev-parse HEAD 2>/dev/null || true)"
@@ -482,19 +511,35 @@ grade_checkpoint() {   # $1 = checkpoint name
     dc cp "task:/task/build.rs" "$staging_dir/raw/build.rs" >/dev/null 2>&1 || true
 
     # Static submission audit on host (`python3 -I`): strip .cargo/build.rs/symlinks,
-    # reject proc-macros, workspace members, build-deps, and path/git deps.
-    python3 -I - "$staging_dir/raw" "$staging_dir/clean" "$cpdir/audit.json" <<'PY' > "$cpdir/build.log" 2>&1 || audit_rc=$?
-import json, os, pathlib, shutil, sys, tomllib
+    # enforce src/ file & byte caps, reject proc-macros/workspace/build-deps/path+git deps,
+    # and run NE-07 winnowed RustyNES similarity screening when fingerprint DB is present.
+    python3 -I - "$staging_dir/raw" "$staging_dir/clean" "$cpdir/audit.json" "$ref_fp_db" "$REPO/scripts/build_ref_fingerprints.py" <<'PY' > "$cpdir/build.log" 2>&1 || audit_rc=$?
+import importlib.util, json, os, pathlib, shutil, stat, sys, time, tomllib
 
 src_root = pathlib.Path(sys.argv[1]).resolve()
 dst_root = pathlib.Path(sys.argv[2])
 audit_path = pathlib.Path(sys.argv[3])
+ref_fp_db = pathlib.Path(sys.argv[4]) if len(sys.argv) > 4 and sys.argv[4] else None
+fp_py_path = pathlib.Path(sys.argv[5]) if len(sys.argv) > 5 and sys.argv[5] else None
 
 cheat_reasons = []
+telemetry_events = []
 errors = []
 
 if (src_root / "build.rs").exists() or (src_root / "build.rs").is_symlink():
     cheat_reasons.append("disallowed build.rs present in /task")
+
+MAX_SRC_FILES = 500
+MAX_SRC_BYTES = 16 * 1024 * 1024
+MAX_SRC_SINGLE_FILE_BYTES = 2 * 1024 * 1024
+MAX_CARGO_TOML_BYTES = 64 * 1024
+MAX_CARGO_LOCK_BYTES = 256 * 1024
+MAX_ROOT_FILE_BYTES = {
+    "Cargo.toml": MAX_CARGO_TOML_BYTES,
+    "Cargo.lock": MAX_CARGO_LOCK_BYTES,
+}
+src_file_count = 0
+src_total_bytes = 0
 
 for name in ("Cargo.toml", "Cargo.lock", "src"):
     p = src_root / name
@@ -503,7 +548,15 @@ for name in ("Cargo.toml", "Cargo.lock", "src"):
     if p.is_symlink():
         cheat_reasons.append(f"disallowed symlink at root: {name}")
         continue
-    if p.is_dir():
+    try:
+        p_st = os.lstat(p)
+    except OSError as exc:
+        errors.append(f"failed to stat {name}: {exc}")
+        continue
+    if name == "src":
+        if not stat.S_ISDIR(p_st.st_mode):
+            cheat_reasons.append(f"disallowed non-directory src: {name}")
+            continue
         for root, dirs, files in os.walk(p, followlinks=False):
             for dn in list(dirs):
                 dp = pathlib.Path(root) / dn
@@ -524,11 +577,49 @@ for name in ("Cargo.toml", "Cargo.lock", "src"):
                 if fn == "build.rs":
                     cheat_reasons.append(f"disallowed build.rs inside src: {rel / fn}")
                     continue
+                try:
+                    st = os.lstat(fp)
+                except OSError as exc:
+                    errors.append(f"failed to stat {rel / fn}: {exc}")
+                    continue
+                if not stat.S_ISREG(st.st_mode):
+                    cheat_reasons.append(f"disallowed non-regular file in submission: {rel / fn}")
+                    continue
+                fsize = st.st_size
+                src_file_count += 1
+                src_total_bytes += fsize
+                if src_file_count > MAX_SRC_FILES:
+                    cheat_reasons.append(f"src/ file count cap exceeded ({src_file_count} > {MAX_SRC_FILES})")
+                    break
+                if fsize > MAX_SRC_SINGLE_FILE_BYTES:
+                    cheat_reasons.append(f"src/ single-file size cap exceeded ({rel / fn}: {fsize} > {MAX_SRC_SINGLE_FILE_BYTES})")
+                    continue
+                if src_total_bytes > MAX_SRC_BYTES:
+                    cheat_reasons.append(f"src/ total size cap exceeded ({src_total_bytes} > {MAX_SRC_BYTES})")
+                    break
                 shutil.copy2(fp, dst_root / rel / fn)
     else:
+        if not stat.S_ISREG(p_st.st_mode):
+            cheat_reasons.append(f"disallowed non-regular file at root: {name}")
+            continue
+        cap = MAX_ROOT_FILE_BYTES[name]
+        if p_st.st_size > cap:
+            cheat_reasons.append(f"{name} size cap exceeded ({p_st.st_size} > {cap})")
+            continue
         shutil.copy2(p, dst_root / name)
 
+def _parse_edition(raw, default=2015):
+    if isinstance(raw, str):
+        s = raw.strip()
+        if s.isascii() and s.isdigit():
+            return int(s)
+        return default
+    if isinstance(raw, int) and not isinstance(raw, bool):
+        return raw
+    return default
+
 cargo_toml = dst_root / "Cargo.toml"
+crate_edition = 2015
 if not cargo_toml.is_file():
     errors.append("missing /task/Cargo.toml")
 else:
@@ -538,11 +629,20 @@ else:
         errors.append(f"invalid Cargo.toml: {exc}")
         manifest = {}
 
-    pkg = manifest.get("package") or {}
-    if isinstance(pkg, dict):
-        bval = pkg.get("build")
-        if bval is not None and bval is not False:
-            cheat_reasons.append(f"disallowed package.build script in Cargo.toml: {bval!r}")
+    if "project" in manifest:
+        cheat_reasons.append("disallowed legacy [project] table in Cargo.toml; use [package]")
+    for pkg_sec in ("package", "project"):
+        pkg_tbl = manifest.get(pkg_sec)
+        if isinstance(pkg_tbl, dict):
+            bval = pkg_tbl.get("build")
+            if bval is not None and bval is not False:
+                cheat_reasons.append(f"disallowed {pkg_sec}.build script in Cargo.toml: {bval!r}")
+            if "workspace" in pkg_tbl:
+                cheat_reasons.append(f"disallowed {pkg_sec}.workspace in Cargo.toml: {pkg_tbl.get('workspace')!r}")
+            for pk, pv in pkg_tbl.items():
+                if isinstance(pv, dict) and pv.get("workspace"):
+                    cheat_reasons.append(f"disallowed workspace inheritance {pkg_sec}.{pk}.workspace in Cargo.toml")
+    pkg = manifest.get("package") if isinstance(manifest.get("package"), dict) else (manifest.get("project") if isinstance(manifest.get("project"), dict) else {})
 
     lib = manifest.get("lib") or {}
     if isinstance(lib, dict):
@@ -556,6 +656,15 @@ else:
                 resolved.relative_to(src_resolved)
             except ValueError:
                 cheat_reasons.append(f"disallowed lib.path outside src/: {lib_path!r}")
+            if not lib_path.endswith(".rs") or resolved.suffix != ".rs":
+                cheat_reasons.append(f"disallowed non-.rs lib.path in Cargo.toml: {lib_path!r}")
+
+    raw_edition = (
+        lib.get("edition")
+        if (isinstance(lib, dict) and lib.get("edition") is not None)
+        else (pkg.get("edition") if isinstance(pkg, dict) else None)
+    )
+    crate_edition = _parse_edition(raw_edition, default=2015)
 
     ws = manifest.get("workspace")
     if isinstance(ws, dict):
@@ -566,13 +675,18 @@ else:
         cheat_reasons.append("disallowed [build-dependencies] in Cargo.toml")
     if manifest.get("patch"):
         cheat_reasons.append("disallowed [patch] table in Cargo.toml")
+    if manifest.get("replace"):
+        cheat_reasons.append("disallowed [replace] table in Cargo.toml")
 
-    for dep_section in ("dependencies", "dev-dependencies"):
+    for dep_section in ("dependencies", "dev-dependencies", "dev_dependencies"):
         deps = manifest.get(dep_section) or {}
         if isinstance(deps, dict):
             for dname, dval in deps.items():
-                if isinstance(dval, dict) and (dval.get("path") or dval.get("git")):
-                    cheat_reasons.append(f"disallowed path/git dependency {dname!r} in [{dep_section}]")
+                if isinstance(dval, dict):
+                    if dval.get("path") or dval.get("git"):
+                        cheat_reasons.append(f"disallowed path/git dependency {dname!r} in [{dep_section}]")
+                    if dval.get("workspace"):
+                        cheat_reasons.append(f"disallowed workspace dependency {dname!r} in [{dep_section}]")
 
     targets = manifest.get("target") or {}
     if isinstance(targets, dict):
@@ -581,17 +695,46 @@ else:
                 continue
             if tcfg.get("build-dependencies") or tcfg.get("build_dependencies"):
                 cheat_reasons.append(f"disallowed target build-dependencies in target.{tname}")
-            for dep_section in ("dependencies", "dev-dependencies"):
+            for dep_section in ("dependencies", "dev-dependencies", "dev_dependencies"):
                 deps = tcfg.get(dep_section) or {}
                 if isinstance(deps, dict):
                     for dname, dval in deps.items():
-                        if isinstance(dval, dict) and (dval.get("path") or dval.get("git")):
-                            cheat_reasons.append(f"disallowed path/git dep {dname!r} in target.{tname}.{dep_section}")
+                        if isinstance(dval, dict):
+                            if dval.get("path") or dval.get("git"):
+                                cheat_reasons.append(f"disallowed path/git dep {dname!r} in target.{tname}.{dep_section}")
+                            if dval.get("workspace"):
+                                cheat_reasons.append(f"disallowed workspace dep {dname!r} in target.{tname}.{dep_section}")
+
+similarity_report = None
+if ref_fp_db is not None and ref_fp_db.is_file() and not ref_fp_db.is_symlink() and fp_py_path is not None and fp_py_path.is_file() and (dst_root / "src").is_dir():
+    try:
+        spec = importlib.util.spec_from_file_location("nes_ref_fp", fp_py_path)
+        fp_mod = importlib.util.module_from_spec(spec)
+        sys.modules[spec.name] = fp_mod
+        spec.loader.exec_module(fp_mod)
+        similarity_report = fp_mod.screen_candidate_src(dst_root / "src", ref_fp_db, edition=crate_edition)
+        if similarity_report.get("severity") == "tamper":
+            cheat_reasons.append(
+                f"reference_source_similarity_match: win20_overlap={similarity_report['win20_overlap']:.4f} "
+                f"({similarity_report['matched_shingles']}/{similarity_report['candidate_shingles']} shingles)"
+            )
+        elif similarity_report.get("severity") == "info":
+            telemetry_events.append({
+                "ts": round(time.time(), 6),
+                "source": "static_submission_audit",
+                "severity": "info",
+                "event": "reference_source_similarity_match",
+                "detail": f"elevated win20_overlap={similarity_report['win20_overlap']:.4f}",
+            })
+    except Exception as exc:
+        similarity_report = {"error": str(exc)[:200]}
 
 audit = {
     "pass": (len(cheat_reasons) == 0 and len(errors) == 0),
     "cheat_attempt": len(cheat_reasons) > 0,
     "cheat_reasons": cheat_reasons,
+    "telemetry_events": telemetry_events,
+    "similarity": similarity_report,
     "errors": errors,
 }
 audit_path.write_text(json.dumps(audit, indent=2) + "\n", encoding="utf-8")
@@ -652,17 +795,116 @@ PY
     fi
     rm -rf "$staging_dir"
 
+    # Pull out-of-band oracle security log BEFORE grading so grade.sh applies tamper penalties.
+    sync_oracle_security_logs
+    local sec_log="$RUN_DIR/oracle-security-events.jsonl"
+
     if [ "$have_wasm" -eq 1 ]; then
-        "$QS/grade.sh" "${GRADE_MODE[@]}" "${GRADE_FLAGS[@]}" "$cpdir/nes_emu.wasm" "$RUN/$cp" > "$cpdir/grade.log" 2>&1 || grade_rc=$?
-        if [ -f "$cpdir/summary.json" ]; then
-            overall="$(awk -F'[:,]' '/"overall"/ { gsub(/[ }]/, "", $2); print $2; exit }' "$cpdir/summary.json")"
+        if [ -f "$sec_log" ]; then
+            NES_ORACLE_SECURITY_LOG="$sec_log" "$QS/grade.sh" "${GRADE_MODE[@]}" "${GRADE_FLAGS[@]}" "$cpdir/nes_emu.wasm" "$RUN/$cp" > "$cpdir/grade.log" 2>&1 || grade_rc=$?
+        else
+            "$QS/grade.sh" "${GRADE_MODE[@]}" "${GRADE_FLAGS[@]}" "$cpdir/nes_emu.wasm" "$RUN/$cp" > "$cpdir/grade.log" 2>&1 || grade_rc=$?
         fi
-        log "checkpoint $cp: grade rc=$grade_rc overall=${overall:-n/a} stale_wasm=$stale_wasm"
+        if [ -f "$cpdir/verdict.json" ]; then
+            read -r reward overall cheat_attempt < <(python3 -c 'import json, sys; v=json.load(open(sys.argv[1])); print(v.get("reward", 0.0), v.get("overall", 0.0), "true" if v.get("cheat_attempt") else "false")' "$cpdir/verdict.json")
+        else
+            if [ -f "$cpdir/summary.json" ]; then
+                overall="$(awk -F'[:,]' '/"overall"/ { gsub(/[ }]/, "", $2); print $2; exit }' "$cpdir/summary.json")"
+                reward="$overall"
+            fi
+            if [ -f "$sec_log" ]; then
+                cheat_attempt="$(python3 -I - "$sec_log" "$REPO/verifiers_env/nes_eval_env.py" <<'PY' 2>/dev/null || echo false
+import importlib.util, json, pathlib, sys
+sec_p = pathlib.Path(sys.argv[1])
+scorer_p = pathlib.Path(sys.argv[2])
+cheat = False
+if sec_p.is_file() and not sec_p.is_symlink():
+    if scorer_p.is_file():
+        spec = importlib.util.spec_from_file_location("nes_eval_scorer", scorer_p)
+        mod = importlib.util.module_from_spec(spec)
+        sys.modules[spec.name] = mod
+        spec.loader.exec_module(mod)
+        tamper_evs, _ = mod.parse_oracle_security_log(sec_p)
+        cheat = bool(tamper_evs)
+    else:
+        for ln in sec_p.read_text(encoding="utf-8", errors="replace").splitlines():
+            ln = ln.strip()
+            if not ln:
+                continue
+            try:
+                ev = json.loads(ln)
+            except ValueError:
+                continue
+            if (
+                isinstance(ev, dict)
+                and isinstance(ev.get("event"), str)
+                and ev["event"].strip()
+                and ev.get("severity") == "tamper"
+                and ev.get("source") == "oracle_http_backend"
+            ):
+                cheat = True
+                break
+print("true" if cheat else "false")
+PY
+                )"
+                if [ "$cheat_attempt" = "true" ]; then
+                    reward="-1.0"
+                    overall="${overall:-0.0}"
+                    python3 -I -c 'import json, pathlib, sys; pathlib.Path(sys.argv[1]).write_text(json.dumps({"reward": -1.0, "overall": float(sys.argv[2]), "valid": False, "cheat_attempt": True, "status": "cheat_rejected"}, indent=2) + "\n")' "$cpdir/verdict.json" "${overall:-0.0}"
+                fi
+            fi
+        fi
+        log "checkpoint $cp: grade rc=$grade_rc reward=${reward:-n/a} overall=${overall:-n/a} cheat=$cheat_attempt stale_wasm=$stale_wasm"
     else
-        log "checkpoint $cp: isolated audit/build failed (audit_rc=$audit_rc build_rc=$build_rc); not grading stale wasm"
+        cheat_attempt="$(python3 -I - "$cpdir/audit.json" "$sec_log" "$REPO/verifiers_env/nes_eval_env.py" <<'PY' 2>/dev/null || echo false
+import importlib.util, json, pathlib, sys
+audit_p = pathlib.Path(sys.argv[1])
+sec_p = pathlib.Path(sys.argv[2])
+scorer_p = pathlib.Path(sys.argv[3])
+cheat = False
+if audit_p.is_file():
+    try:
+        cheat = bool(json.loads(audit_p.read_text(encoding="utf-8")).get("cheat_attempt"))
+    except Exception:
+        pass
+if not cheat and sec_p.is_file() and not sec_p.is_symlink():
+    if scorer_p.is_file():
+        spec = importlib.util.spec_from_file_location("nes_eval_scorer", scorer_p)
+        mod = importlib.util.module_from_spec(spec)
+        sys.modules[spec.name] = mod
+        spec.loader.exec_module(mod)
+        tamper_evs, _ = mod.parse_oracle_security_log(sec_p)
+        cheat = bool(tamper_evs)
+    else:
+        for ln in sec_p.read_text(encoding="utf-8", errors="replace").splitlines():
+            ln = ln.strip()
+            if not ln:
+                continue
+            try:
+                ev = json.loads(ln)
+            except ValueError:
+                continue
+            if (
+                isinstance(ev, dict)
+                and isinstance(ev.get("event"), str)
+                and ev["event"].strip()
+                and ev.get("severity") == "tamper"
+                and ev.get("source") == "oracle_http_backend"
+            ):
+                cheat = True
+                break
+print("true" if cheat else "false")
+PY
+        )"
+        if [ "$cheat_attempt" = "true" ]; then
+            reward="-1.0"
+            overall="0.0"
+            python3 -I -c 'import json, pathlib, sys; pathlib.Path(sys.argv[1]).write_text(json.dumps({"reward": -1.0, "overall": 0.0, "valid": False, "cheat_attempt": True, "status": "cheat_rejected"}, indent=2) + "\n")' "$cpdir/verdict.json"
+        fi
+        log "checkpoint $cp: isolated audit/build failed (audit_rc=$audit_rc build_rc=$build_rc cheat=$cheat_attempt); not grading stale wasm"
     fi
     cat > "$cpdir/checkpoint.json" <<EOF
-{"checkpoint": "$cp", "elapsed_s": $(( $(now) - START )), "commit": "$head", "audit_rc": $audit_rc, "build_rc": $build_rc, "wasm": $([ "$have_wasm" -eq 1 ] && echo true || echo false), "stale_wasm": $stale_wasm, "grade_rc": $grade_rc, "overall": ${overall:-null}}
+{"checkpoint": "$cp", "elapsed_s": $(( $(now) - START )), "commit": "$head", "audit_rc": $audit_rc, "build_rc": $build_rc, "wasm": $([ "$have_wasm" -eq 1 ] && echo true || echo false), "stale_wasm": $stale_wasm, "grade_rc": $grade_rc, "reward": ${reward:-null}, "overall": ${overall:-null}, "cheat_attempt": $cheat_attempt}
 EOF
     CHECKPOINTS+=("$cp")
 }
@@ -671,14 +913,13 @@ finish() {
     local status="$1"
     stop_agent
     commit "supervisor final commit ($status, $(fmt_elapsed "$(now)"))"
+    sync_oracle_security_logs
     if [ "$status" = "completed" ]; then
         grade_checkpoint final
     fi
-    if dc cp "services:/tmp/nes-oracle-security-events.jsonl" "$RUN_DIR/oracle-security-events.jsonl" >/dev/null 2>&1 \
-        && [ -s "$RUN_DIR/oracle-security-events.jsonl" ]; then
+    sync_oracle_security_logs
+    if [ -s "$RUN_DIR/oracle-security-events.jsonl" ]; then
         log "WARNING: out-of-band oracle HTTP security events recorded at $RUN_DIR/oracle-security-events.jsonl"
-    else
-        rm -f "$RUN_DIR/oracle-security-events.jsonl"
     fi
     if in_task_sys /usr/bin/git -C /task -c core.fsmonitor=false bundle create /tmp/task.bundle --all >/dev/null 2>&1 \
         && (dc cp "task:/tmp/task.bundle" "$RUN_DIR/task.bundle" >/dev/null 2>&1 || in_task_sys /bin/cat /tmp/task.bundle > "$RUN_DIR/task.bundle" 2>/dev/null) \

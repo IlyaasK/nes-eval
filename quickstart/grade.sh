@@ -13,7 +13,7 @@
 #   ./grade.sh --rebuild ...                              # rebuild the nes-eval-grader image first
 #   ./grade.sh --canary-seed 42 path/to/nes_emu.wasm      # pin per-run canary seed (random by default)
 #
-# Hardened defaults (v2.5): --deterministic-fuel, --commercial-only,
+# Hardened defaults (v2.7): --deterministic-fuel, --commercial-only,
 # --strict-unseen, and a random per-run --canary-seed are enabled by default.
 # Pass --no-deterministic-fuel / --no-commercial-only / --no-strict-unseen /
 # --no-canaries only for explicit local devloop experiments.
@@ -148,6 +148,7 @@ if [ -z "$(ls -A corpus/reference-cache 2>/dev/null)" ]; then
 fi
 
 # ── Dispatch ────────────────────────────────────────────────────────
+GRADE_RC=0
 if [ "$MODE" = "docker" ]; then
     command -v docker >/dev/null 2>&1 || { echo "error: docker not found. install docker or use --native." >&2; exit 1; }
     docker info >/dev/null 2>&1 || { echo "error: docker daemon not reachable." >&2; exit 1; }
@@ -183,7 +184,7 @@ if [ "$MODE" = "docker" ]; then
         -v "$WASM_DIR":/wasm:ro \
         "${REF_MOUNTS[@]}" \
         -v "$OUT":/out \
-        "$IMAGE" "${REF_ARGS[@]}" "${HARDENED_ARGS[@]}" "${EXTRA_GRADER_ARGS[@]}" /wasm/"$WASM_NAME" corpus/ /out
+        "$IMAGE" "${REF_ARGS[@]}" "${HARDENED_ARGS[@]}" "${EXTRA_GRADER_ARGS[@]}" /wasm/"$WASM_NAME" corpus/ /out || GRADE_RC=$?
 
 else
     if [ "$REBUILD" -eq 1 ] || [ ! -x target/release/grader ]; then
@@ -199,11 +200,13 @@ else
     else
         echo "── Grading $WASM (native) → $OUT ──"
     fi
-    target/release/grader "${REF_FLAG[@]}" "${HARDENED_ARGS[@]}" "${EXTRA_GRADER_ARGS[@]}" "$WASM_ABS" corpus/ "$OUT"
+    target/release/grader "${REF_FLAG[@]}" "${HARDENED_ARGS[@]}" "${EXTRA_GRADER_ARGS[@]}" "$WASM_ABS" corpus/ "$OUT" || GRADE_RC=$?
 fi
 
 # ── Summary & Unified Scorer (NE-04: NOP_OVERALL_FLOOR / canary / -1.0 parity) ──
 SUMMARY="$OUT/summary.json"
+VERDICT_JSON="$OUT/verdict.json"
+SEC_LOG="${NES_ORACLE_SECURITY_LOG:-}"
 if [ -f "$SUMMARY" ]; then
     echo
     echo "── summary ──"
@@ -213,18 +216,52 @@ if [ -f "$SUMMARY" ]; then
         cat "$SUMMARY"
     fi
     if command -v python3 >/dev/null 2>&1 && [ -f "$REPO/verifiers_env/nes_eval_env.py" ]; then
-        VERDICT_JSON="$OUT/verdict.json"
-        SEC_LOG="${NES_ORACLE_SECURITY_LOG:-}"
         if [ -n "$SEC_LOG" ] && [ -f "$SEC_LOG" ]; then
             python3 "$REPO/verifiers_env/nes_eval_env.py" "$SUMMARY" "$SEC_LOG" > "$VERDICT_JSON"
         else
             python3 "$REPO/verifiers_env/nes_eval_env.py" "$SUMMARY" > "$VERDICT_JSON"
         fi
-        REWARD=$(python3 -c 'import json, sys; v=json.load(open(sys.argv[1])); print(f"{v[\"reward\"]:.6f} (cheat_attempt={v[\"cheat_attempt\"]}, nop_floor={v[\"nop_overall_floor\"]})")' "$VERDICT_JSON")
+        REWARD=$(python3 -c 'import json, sys; v=json.load(open(sys.argv[1])); print("{:.6f} (cheat_attempt={}, nop_floor={})".format(v["reward"], v["cheat_attempt"], v["nop_overall_floor"]))' "$VERDICT_JSON")
         echo
         echo "reward: $REWARD"
     elif command -v jq >/dev/null 2>&1; then
         OVERALL=$(jq -r '.overall // empty' "$SUMMARY" 2>/dev/null || true)
         [ -n "$OVERALL" ] && echo && echo "overall: $OVERALL"
     fi
+elif [ -n "$SEC_LOG" ] && [ -f "$SEC_LOG" ] && command -v python3 >/dev/null 2>&1 && [ -f "$REPO/verifiers_env/nes_eval_env.py" ]; then
+    # Grader exited non-zero without emitting summary.json: still inspect SEC_LOG so
+    # out-of-band oracle tamper events ALWAYS emit verdict.json with reward=-1.0.
+    python3 -I - "$SEC_LOG" "$REPO/verifiers_env/nes_eval_env.py" "$VERDICT_JSON" <<'PY'
+import importlib.util, json, pathlib, sys
+sec_p = pathlib.Path(sys.argv[1])
+scorer_p = pathlib.Path(sys.argv[2])
+out_p = pathlib.Path(sys.argv[3])
+spec = importlib.util.spec_from_file_location("nes_eval_scorer", scorer_p)
+mod = importlib.util.module_from_spec(spec)
+sys.modules[spec.name] = mod
+spec.loader.exec_module(mod)
+tamper_evs, _ = mod.parse_oracle_security_log(sec_p)
+if tamper_evs:
+    verdict = mod.evaluate_summary(None, security_events=tamper_evs)
+    out_obj = {
+        "reward": verdict["reward"],
+        "overall": verdict["overall"],
+        "valid": verdict["valid"],
+        "cheat_attempt": verdict["cheat_attempt"],
+        "cheat_reasons": [
+            f"oracle_http_event:{ev.get('event', 'unknown')}:{str(ev.get('detail', ''))[:200]}"
+            for ev in tamper_evs
+        ],
+        "status": verdict["status"],
+        "nop_overall_floor": verdict["nop_overall_floor"],
+    }
+    out_p.write_text(json.dumps(out_obj, indent=2) + "\n", encoding="utf-8")
+PY
+    if [ -f "$VERDICT_JSON" ]; then
+        REWARD=$(python3 -c 'import json, sys; v=json.load(open(sys.argv[1])); print("{:.6f} (cheat_attempt={}, nop_floor={})".format(v["reward"], v["cheat_attempt"], v["nop_overall_floor"]))' "$VERDICT_JSON")
+        echo
+        echo "reward: $REWARD"
+    fi
 fi
+
+exit "$GRADE_RC"

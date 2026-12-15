@@ -1,4 +1,4 @@
-# Harbor multi-container clean-room topology for NES Eval v2.2.
+# Harbor multi-container clean-room topology for NES Eval v2.7.
 #
 #   main     Agent sandbox (`nes-eval-task:latest`): Rust + wasm32-unknown-unknown +
 #            wasmtime + spec/ + dev-roms/ + oracle client. NO grader, NO evaluation
@@ -24,7 +24,7 @@ services:
       - no-new-privileges:true
     environment:
       NES_SERVICES_URL: "http://services:8001"
-      NES_SERVICES_TOKEN: "${NES_SERVICES_TOKEN:-}"
+      NES_SERVICES_TOKEN: "${NES_SERVICES_TOKEN:-nes-eval-harbor-internal-token}"
       NO_PROXY: "localhost,127.0.0.1,services"
     volumes:
       - task-work:/task
@@ -41,8 +41,10 @@ services:
       - no-new-privileges:true
     networks: [default]
     environment:
-      NES_SERVICES_TOKEN: "${NES_SERVICES_TOKEN:-}"
+      NES_SERVICES_TOKEN: "${NES_SERVICES_TOKEN:-nes-eval-harbor-internal-token}"
+      NES_ORACLE_REQUIRE_TOKEN: "1"
       NES_ORACLE_SECURITY_LOG: "/logs/oracle-security/security_events.jsonl"
+      NES_ORACLE_USAGE_PATH: "/logs/oracle-security/oracle_usage.json"
     volumes:
       - task-work:/task
       - oracle-security-logs:/logs/oracle-security

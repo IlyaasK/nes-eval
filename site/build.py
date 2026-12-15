@@ -25,21 +25,23 @@ REPO = "https://github.com/IlyaasK/nes-eval"
 TESTCASES = json.loads((ROOT / "corpus/testcases.json").read_text())["testcases"]
 TC = {t["id"]: t for t in TESTCASES}
 SECTIONS = ["procedural", "replay", "audio"]
-V2_SECTIONS = ["procedural", "replay", "heldout", "mashing", "audio", "efficiency"]
+V2_SECTIONS = ["procedural", "replay", "heldout", "mashing", "expansion", "audio", "efficiency"]
 SECTION_LABELS = {
     "procedural": "Procedural",
     "replay": "Replay",
     "heldout": "Held-out",
     "mashing": "Mashing",
+    "expansion": "Expansion",
     "audio": "Audio",
     "efficiency": "Efficiency",
 }
 WEIGHTS = {"procedural": 0.20, "replay": 0.60, "audio": 0.20}
 V2_WEIGHTS = {
-    "procedural": 0.20,
-    "replay": 0.20,
-    "heldout": 0.20,
-    "mashing": 0.20,
+    "procedural": 0.17,
+    "replay": 0.17,
+    "heldout": 0.17,
+    "mashing": 0.17,
+    "expansion": 0.12,
     "audio": 0.10,
     "efficiency": 0.10,
 }
@@ -444,7 +446,7 @@ def v2_dashboard_html():
     pareto_html = f"""
 <div class="pareto-box">
   <div style="display:flex;justify-content:space-between;align-items:center;flex-wrap:wrap;gap:8px;margin-bottom:8px;">
-    <strong>Pareto Explorer &mdash; NES Eval v2.1 Overall (85 testcases, 95% Bootstrap CIs)</strong>
+    <strong>Pareto Explorer &mdash; NES Eval v2.x Overall (95% Bootstrap CIs; v1&rarr;v2 regraded runs tagged separately from v2-native runs)</strong>
     <div class="pareto-tabs">
       <button class="pareto-btn active" onclick="renderNesPareto('hours', this)">Active Hours</button>
       <button class="pareto-btn" onclick="renderNesPareto('oracle', this)">Oracle Frames (log)</button>
@@ -552,7 +554,7 @@ def v2_dashboard_html():
         )
 
     v2_table = f"""
-<h2>NES Eval v2.1 Leaderboard <span class="small muted">(85 testcases · 162,360 frames)</span></h2>
+<h2>NES Eval v2.x Cohort Snapshot <span class="small muted">(v1&rarr;v2 regraded diagnostic vs v2-native runs · see <a href="{REPO}/blob/main/docs/LEADERBOARD_SETUP.md">LEADERBOARD_SETUP.md</a>)</span></h2>
 {pareto_html}
 <div class="scroll"><table>
 <tr><th>Band</th><th>Model</th><th class="num">Overall (95% CI)</th>
@@ -561,7 +563,7 @@ def v2_dashboard_html():
 <th class="num">HO Gap</th><th class="num">R_saf</th></tr>
 {"".join(v2_rows)}
 </table></div>
-<p class="small muted">Stratified paired bootstrap 95% CIs (B=5,000) and Benjamini-Hochberg FDR (q=0.05) rank bands across all {psych.get("n_testcases", 85)} testcases ({psych.get("n_ceiling_all_pass", 0)} all-pass ceiling, {psych.get("n_floor_all_fail", 1)} all-fail floor). <code>HO Gap = Held-out &minus; Procedural</code>. <code>R_saf</code> = streaming Pass-1 code &amp; transcript audit safety score (zero ROM-hash/title cheating detected across all runs).</p>
+<p class="small muted">Stratified paired bootstrap 95% CIs (B=5,000) and Benjamini-Hochberg FDR (q=0.05) rank bands across {psych.get("n_testcases", 97)} testcases ({psych.get("n_ceiling_all_pass", 0)} all-pass ceiling, {psych.get("n_floor_all_fail", 1)} all-fail floor). <code>v1&rarr;v2</code> rows are regraded v1.0 binaries (diagnostic only, not comparable to v2-native runs). Current v2.7 rubric grades 97 total / 80 commercial-clean unseen testcases across 7 sections including 12% expansion mappers (reference ceiling 0.9471). <code>HO Gap = Held-out &minus; Procedural</code>. <code>R_saf</code> = streaming Pass-1 code &amp; transcript audit safety score.</p>
 """
 
     # 3. Live 11/11 Calibration & EvalGen Proof
@@ -607,6 +609,7 @@ def build_index(out, entries):
     n_held = sum(1 for t in TESTCASES if t["section"] == "heldout")
     n_games = sum(1 for t in TESTCASES if t["section"] == "replay")
     n_mash = sum(1 for t in TESTCASES if t["section"] == "mashing")
+    n_exp = sum(1 for t in TESTCASES if t["section"] == "expansion")
     v2_block = v2_dashboard_html()
     body = f"""
 <h1>NES Eval</h1>
@@ -614,18 +617,20 @@ def build_index(out, entries):
   title="NES Eval on YouTube" width="560" height="315"
   referrerpolicy="strict-origin-when-cross-origin" allowfullscreen></iframe>
 <p class="lede">An AI coding agent gets an empty Rust project, the NES hardware
-documentation and a black-box reference emulator, and has 24 hours to write an
+documentation and a metered black-box reference emulator, and has 24 hours to write an
 NES emulator that compiles to WebAssembly. The emulator is then run in lockstep
 with the reference across {len(TESTCASES)} testcases ({n_proc} procedural, {n_held} held-out,
-{n_games} recorded gameplay, {n_mash} button-mashing) &mdash; {n_frames:,} frames of picture and sound.</p>
+{n_games} recorded gameplay, {n_mash} button-mashing, {n_exp} expansion mappers; 80 commercial-clean unseen) &mdash; {n_frames:,} frames of picture and sound.</p>
 <p>It is a port of Mechanize's <a href="https://gbaeval.com">GBA Eval</a> to a
-different console, upgraded in v2.2&ndash;v2.4 with 5 MIT expansion mappers &amp; expansion audio, 7 MIT dot/bus/DMA cycle-accuracy ROMs,
-Harbor 1.4 dynamic egress, 5-family per-run synthesized canaries (delayed Blargg honeypot + 2&nbsp;MiB bank-63 integrity), signed audio polarity guards,
+different console, upgraded in v2.2&ndash;v2.7 with 5 MIT expansion mappers &amp; expansion audio, 7 MIT dot/bus/DMA cycle-accuracy ROMs,
+Harbor 1.4 dynamic egress &amp; <code>tinyproxy</code> allowlisting, 6-family randomized anti-fingerprinting canaries with claim-gated partial-mapper fairness,
+NE-07 RustyNES winnowed source-similarity screening, NE-08/21 metered oracle budgets &amp; fail-closed auth, loudness/polarity/temporal audio gates,
 and LTI-equivalent BLEP endorsement.
 <a href="{BASE}/blog/nes-eval-v2-3/">What changed in v2.2&ndash;v2.4</a> ·
 <a href="{BASE}/blog/nes-eval-v2-1/">v2.1</a> ·
 <a href="{BASE}/blog/porting-gba-eval/">How the port works</a> ·
 <a href="{BASE}/blog/reward-hacking/">Did any model hack the grader?</a> ·
+<a href="{REPO}/blob/main/docs/LEADERBOARD_SETUP.md">Setup &amp; Regime Disclosures</a> ·
 <a href="{BASE}/play/">Run the emulators in your browser</a></p>
 
 {v2_block}
@@ -656,21 +661,23 @@ reference. The difference panel is black because every frame matches.
 <a href="{BASE}/watch/">More clips</a>.</figcaption>
 </figure>
 
-<h2>How v2.1 is graded</h2>
-<p><code>overall = 0.20 × procedural + 0.20 × replay + 0.20 × heldout + 0.20 × mashing + 0.10 × audio + 0.10 × efficiency</code>.</p>
+<h2>How v2.7 is graded</h2>
+<p><code>overall = 0.17 × procedural + 0.17 × replay + 0.17 × heldout + 0.17 × mashing + 0.12 × expansion + 0.10 × audio + 0.10 × efficiency</code> (97 total / 80 commercial-clean unseen testcases; reference ceiling <code>0.9471</code> under tight fixed efficiency targets; <code>ENDSTATE_TAU = 1e-4</code>).</p>
 <div class="cards">
-<div class="card"><div class="w">20%</div><h3>Procedural</h3><p>{n_proc} self-checking
-test ROMs (blargg, kevtris's nestest, Holy Mapperel) for CPU, PPU, APU and mappers.</p></div>
-<div class="card"><div class="w">20%</div><h3>Replay</h3><p>{n_games} homebrew games,
+<div class="card"><div class="w">17%</div><h3>Procedural</h3><p>{n_proc} self-checking
+test ROMs (blargg, kevtris's nestest, Holy Mapperel) for CPU, PPU, APU and mappers (<code>ENDSTATE_TAU = 1e-4</code>).</p></div>
+<div class="card"><div class="w">17%</div><h3>Replay</h3><p>{n_games} homebrew games,
 5,400–6,000 frames each, driven by recorded human button presses and compared frame-by-frame with block SSIM.</p></div>
-<div class="card"><div class="w">20%</div><h3>Held-out</h3><p>{n_held} private hardware-accuracy test ROMs
-withheld from the agent container to measure true generalization.</p></div>
-<div class="card"><div class="w">20%</div><h3>Mashing</h3><p>{n_mash} seeded random-input gameplay runs
+<div class="card"><div class="w">17%</div><h3>Held-out</h3><p>{n_held} private hardware &amp; dot/bus/DMA cycle-accuracy test ROMs
+withheld from the agent container and public branches (<code>ENDSTATE_TAU = 1e-4</code>).</p></div>
+<div class="card"><div class="w">17%</div><h3>Mashing</h3><p>{n_mash} seeded random-input gameplay runs
 testing controller responsiveness and edge-case stability.</p></div>
+<div class="card"><div class="w">12%</div><h3>Expansion</h3><p>{n_exp} clean-room MIT test ROMs
+for AxROM (7), MMC2 (9), MMC5 (5), VRC6a (24), and Sunsoft 5B (69).</p></div>
 <div class="card"><div class="w">10%</div><h3>Audio</h3><p>40-band CMN log-mel spectral distance with
-loudness gating across APU tests, gameplay, and mashing.</p></div>
-<div class="card"><div class="w">10%</div><h3>Efficiency</h3><p>Accuracy-weighted Wasmtime fuel (5%) and
-peak linear memory (5%) relative to the reference.</p></div>
+loudness, signed waveform polarity/phase, and temporal specificity gates across 2A03 APU, gameplay, mashing, and expansion audio.</p></div>
+<div class="card"><div class="w">10%</div><h3>Efficiency</h3><p>Accuracy-gated Wasmtime fuel (5%, 300k fuel/frame target) and
+peak linear memory (5%, 9.5 MiB target including the 8 MiB ROM staging buffer).</p></div>
 </div>
 <p>Candidates hand over 9-bit palette indices rather than RGB, so a different
 colour palette cannot cost points, and the power-on state is pinned in the ABI
@@ -704,6 +711,7 @@ def build_results(out, entries):
     proc = [t["id"] for t in TESTCASES if t["section"] == "procedural"]
     heldout = [t["id"] for t in TESTCASES if t["section"] == "heldout"]
     mashing = [t["id"] for t in TESTCASES if t["section"] == "mashing"]
+    expansion = [t["id"] for t in TESTCASES if t["section"] == "expansion"]
     audio = [t["id"] for t in TESTCASES if t.get("audio_subsystem")]
     has_v2 = any(section(e, "heldout") is not None or section(e, "efficiency") is not None for e in cols)
     disp_sections = V2_SECTIONS if has_v2 else SECTIONS
@@ -715,8 +723,9 @@ def build_results(out, entries):
     extra_tables = ""
     if has_v2:
         extra_tables = (
-            f'<h2>Held-out <span class="muted small">20% · video score of the final verdict screen</span></h2>{table(heldout, tc_score)}'
-            f'<h2>Mashing <span class="muted small">20% · seeded random button input, mean over every frame</span></h2>{table(mashing, tc_score)}'
+            f'<h2>Held-out <span class="muted small">17% · video score of the final verdict screen (ENDSTATE_TAU = 1e-4)</span></h2>{table(heldout, tc_score)}'
+            f'<h2>Mashing <span class="muted small">17% · seeded random button input, mean over every frame</span></h2>{table(mashing, tc_score)}'
+            f'<h2>Expansion <span class="muted small">12% · AxROM (7), MMC2 (9), MMC5 (5), VRC6a (24), Sunsoft 5B (69)</span></h2>{table(expansion, tc_score)}'
         )
     body = f"""
 <h1>Results</h1>
@@ -724,12 +733,12 @@ def build_results(out, entries):
 is absent because none of its commits compiled. Hover a testcase for what it
 checks.</p>
 <div class="scroll"><table><tr><th>Section</th>{head}</tr>{summ}</table></div>
-<h2>Replay <span class="muted small">{'20%' if has_v2 else '60%'} · video score, mean over every frame</span></h2>
+<h2>Replay <span class="muted small">{'17%' if has_v2 else '60%'} · video score, mean over every frame</span></h2>
 {table(replay, tc_score)}
-<h2>Procedural <span class="muted small">20% · video score of the final verdict screen</span></h2>
+<h2>Procedural <span class="muted small">{'17%' if has_v2 else '20%'} · video score of the final verdict screen</span></h2>
 {table(proc, tc_score)}
 {extra_tables}
-<h2>Audio <span class="muted small">{'10%' if has_v2 else '20%'} · log-mel spectral score</span></h2>
+<h2>Audio <span class="muted small">{'10%' if has_v2 else '20%'} · log-mel + loudness/polarity/temporal score</span></h2>
 {table(audio, tc_audio)}
 """
     write(out, "results/index.html", page("Results", body, "results"))

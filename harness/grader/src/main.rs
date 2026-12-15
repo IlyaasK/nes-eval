@@ -183,7 +183,7 @@ fn main() -> Result<()> {
     let mut strict_unseen = false;
     let mut canary_seed: Option<u64> = None;
     let mut canary_count: usize = 6;
-    let mut canary_frames: u32 = 120;
+    let mut canary_frames: Option<u32> = None;
     while let Some(a) = args.next() {
         if a == "--config" {
             config_path = Some(PathBuf::from(
@@ -216,7 +216,8 @@ fn main() -> Result<()> {
             canary_count = v.parse::<usize>().context("--canary-count must be a positive integer")?;
         } else if a == "--canary-frames" {
             let v = args.next().context("--canary-frames needs a positive integer")?;
-            canary_frames = v.parse::<u32>().context("--canary-frames must be a positive integer")?;
+            let parsed = v.parse::<u32>().context("--canary-frames must be a positive integer")?;
+            canary_frames = Some(parsed.clamp(1, grader::canary::MAX_CANARY_FRAMES));
         } else if a == "--section" {
             let s = args.next().context("--section needs comma-separated section names")?;
             section_filter = Some(s.split(',').map(|x| x.trim().to_string()).filter(|x| !x.is_empty()).collect());
@@ -321,6 +322,23 @@ fn main() -> Result<()> {
     }
     if corpus.testcases.is_empty() {
         bail!("no testcases matched the given --section/--filter");
+    }
+
+    // Fail fast with an actionable diagnostic on public clones lacking the private held-out bundle.
+    let total_heldout = corpus
+        .testcases
+        .iter()
+        .filter(|tc| tc.section == "heldout")
+        .count();
+    let missing_heldout = corpus
+        .testcases
+        .iter()
+        .filter(|tc| tc.section == "heldout" && !corpus.has_rom(tc))
+        .count();
+    if missing_heldout > 0 {
+        bail!(
+            "missing {missing_heldout}/{total_heldout} heldout ROMs; overlay private heldout bundle or pass --section procedural,replay,mashing,expansion"
+        );
     }
 
     // Effective per-testcase frame count (for --quick / --max-frames devloop).
@@ -859,9 +877,16 @@ fn grade_testcase(
         tc.id, tc.section, tc.subsystem
     );
 
-    let rom = corpus
-        .load_rom(tc)
-        .with_context(|| format!("loading ROM for {}", tc.id))?;
+    let rom = corpus.load_rom(tc).with_context(|| {
+        if tc.section == "heldout" {
+            format!(
+                "loading heldout ROM for {} (missing heldout ROMs; overlay private heldout bundle or pass --section procedural,replay,mashing,expansion)",
+                tc.id
+            )
+        } else {
+            format!("loading ROM for {}", tc.id)
+        }
+    })?;
     let replay = corpus
         .load_replay(tc)
         .with_context(|| format!("loading replay for {}", tc.id))?;

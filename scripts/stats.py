@@ -77,6 +77,12 @@ def _stratified_overall(
 
 
 def _eff_ratio_from_summary(summary: dict[str, Any]) -> float:
+    res = summary.get("resources") or {}
+    if isinstance(res, dict):
+        cpu = res.get("cpu_raw")
+        ram = res.get("ram_raw")
+        if cpu is not None and ram is not None:
+            return 0.5 * (float(cpu) + float(ram))
     secs = summary.get("sections") or {}
     eff = secs.get("efficiency")
     if isinstance(eff, dict):

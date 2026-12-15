@@ -53,6 +53,7 @@ COPY --chown=root:root --chmod=0755 \
 # image's group so both sides can read+write /task files.
 RUN groupadd -g 3000 nes && \
     useradd -r -u 5000 -m -d /home/services -G nes services
+RUN install -d -o services -g nes -m 0750 /logs/oracle-security
 
 USER services
 EXPOSE 8001

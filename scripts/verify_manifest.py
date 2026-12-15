@@ -16,6 +16,7 @@ import hashlib
 import json
 import os
 import pathlib
+import subprocess
 import sys
 import tomllib
 
@@ -33,8 +34,25 @@ def _sha256_file(path: pathlib.Path) -> str:
     return h.hexdigest()
 
 
+def _git_tracked_set() -> set[str] | None:
+    """Return repo-relative tracked paths under `harbor/` if inside a git worktree, else None."""
+    try:
+        proc = subprocess.run(
+            ["git", "-C", str(REPO_ROOT), "ls-files", "harbor/"],
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        if proc.returncode == 0:
+            return {ln.strip() for ln in proc.stdout.splitlines() if ln.strip()}
+    except OSError:
+        pass
+    return None
+
+
 def _collect_files() -> dict[str, dict[str, object]]:
     files: dict[str, dict[str, object]] = {}
+    tracked = _git_tracked_set()
     targets = [TASK_DIR, HARBOR_DIR / "trial-analysis.toml"]
     for t in targets:
         if t.is_symlink():
@@ -54,6 +72,11 @@ def _collect_files() -> dict[str, dict[str, object]]:
                     fp = pathlib.Path(root) / fn
                     if fp.is_symlink():
                         raise SystemExit(f"disallowed symlink file: {fp.relative_to(REPO_ROOT)}")
+                    repo_rel = fp.relative_to(REPO_ROOT).as_posix()
+                    # Ignore untracked Cargo.lock (e.g. local cargo build under solution/nes-core)
+                    # so fresh git clones pass manifest verification cleanly with RC=0.
+                    if fn == "Cargo.lock" and (tracked is None or repo_rel not in tracked):
+                        continue
                     rel = fp.relative_to(HARBOR_DIR).as_posix()
                     files[rel] = {"sha256": _sha256_file(fp), "bytes": fp.stat().st_size}
     return dict(sorted(files.items()))
@@ -73,7 +96,7 @@ def build_manifest() -> dict[str, object]:
     return {
         "schema_version": "1.4",
         "task_name": (task_toml.get("task") or {}).get("name", "ilyaask/nes-eval"),
-        "task_version": (task_toml.get("task") or {}).get("version", "2.2.0"),
+        "task_version": (task_toml.get("task") or {}).get("version", "2.7.0"),
         "verifier_mode": "separate-two-phase-nobody+synthesized-canaries",
         "provenance": {
             "harbor_lint_default_findings": 0,

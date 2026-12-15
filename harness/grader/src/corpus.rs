@@ -94,6 +94,10 @@ impl Corpus {
         Ok(corpus)
     }
 
+    pub fn has_rom(&self, tc: &TestCase) -> bool {
+        self.rom_index.contains_key(&tc.rom_sha256)
+    }
+
     pub fn load_rom(&self, tc: &TestCase) -> Result<Vec<u8>> {
         let path = self.rom_index.get(&tc.rom_sha256).ok_or_else(|| {
             anyhow::anyhow!(
