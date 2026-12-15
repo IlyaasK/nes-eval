@@ -5,4 +5,5 @@
 !harness/
 !spec/nes_palette.pal
 !reference/nes-ref.wasm
+!scripts/strip_wasm_names.py
 !quickstart/services/

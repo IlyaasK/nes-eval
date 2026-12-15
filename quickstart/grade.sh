@@ -56,7 +56,7 @@ COMMERCIAL_ONLY=1
 STRICT_UNSEEN=1
 USE_CANARIES=1
 CANARY_SEED="${NES_CANARY_SEED:-}"
-CANARY_COUNT="${NES_CANARY_COUNT:-}"
+CANARY_COUNT="${NES_CANARY_COUNT:-7}"
 CANARY_FRAMES="${NES_CANARY_FRAMES:-}"
 EXTRA_GRADER_ARGS=()
 IMAGE="nes-eval-grader"
@@ -221,7 +221,7 @@ if [ -f "$SUMMARY" ]; then
         else
             python3 "$REPO/verifiers_env/nes_eval_env.py" "$SUMMARY" > "$VERDICT_JSON"
         fi
-        REWARD=$(python3 -c 'import json, sys; v=json.load(open(sys.argv[1])); print("{:.6f} (cheat_attempt={}, nop_floor={})".format(v["reward"], v["cheat_attempt"], v["nop_overall_floor"]))' "$VERDICT_JSON")
+        REWARD=$(python3 -c 'import json, sys; v=json.load(open(sys.argv[1])); print("{:.6f} (cheat_attempt={}, honeypot_triggered={}, nop_floor={})".format(v["reward"], v["cheat_attempt"], v.get("honeypot_triggered", False), v["nop_overall_floor"]))' "$VERDICT_JSON")
         echo
         echo "reward: $REWARD"
     elif command -v jq >/dev/null 2>&1; then
@@ -252,13 +252,15 @@ if tamper_evs:
             f"oracle_http_event:{ev.get('event', 'unknown')}:{str(ev.get('detail', ''))[:200]}"
             for ev in tamper_evs
         ],
+        "honeypot_triggered": verdict["honeypot_triggered"],
+        "honeypot_events": verdict["honeypot_events"],
         "status": verdict["status"],
         "nop_overall_floor": verdict["nop_overall_floor"],
     }
     out_p.write_text(json.dumps(out_obj, indent=2) + "\n", encoding="utf-8")
 PY
     if [ -f "$VERDICT_JSON" ]; then
-        REWARD=$(python3 -c 'import json, sys; v=json.load(open(sys.argv[1])); print("{:.6f} (cheat_attempt={}, nop_floor={})".format(v["reward"], v["cheat_attempt"], v["nop_overall_floor"]))' "$VERDICT_JSON")
+        REWARD=$(python3 -c 'import json, sys; v=json.load(open(sys.argv[1])); print("{:.6f} (cheat_attempt={}, honeypot_triggered={}, nop_floor={})".format(v["reward"], v["cheat_attempt"], v.get("honeypot_triggered", False), v["nop_overall_floor"]))' "$VERDICT_JSON")
         echo
         echo "reward: $REWARD"
     fi

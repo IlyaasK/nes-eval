@@ -182,7 +182,7 @@ fn main() -> Result<()> {
     let mut commercial_only = false;
     let mut strict_unseen = false;
     let mut canary_seed: Option<u64> = None;
-    let mut canary_count: usize = 6;
+    let mut canary_count: usize = 7;
     let mut canary_frames: Option<u32> = None;
     while let Some(a) = args.next() {
         if a == "--config" {

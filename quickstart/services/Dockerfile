@@ -42,6 +42,12 @@ COPY --from=builder --chown=root:root --chmod=0755 \
 RUN install -d -m 0755 /opt/nes-eval
 COPY --chown=root:root --chmod=0644 \
     reference/nes-ref.wasm /opt/nes-eval/nes-ref.wasm
+COPY --chown=root:root --chmod=0755 \
+    scripts/strip_wasm_names.py /tmp/strip_wasm_names.py
+RUN python3 /tmp/strip_wasm_names.py --in-place /opt/nes-eval/nes-ref.wasm \
+    && python3 /tmp/strip_wasm_names.py --check /opt/nes-eval/nes-ref.wasm \
+    && chmod 0644 /opt/nes-eval/nes-ref.wasm \
+    && rm -f /tmp/strip_wasm_names.py
 
 # HTTP server + entrypoint.
 COPY --chown=root:root --chmod=0755 \

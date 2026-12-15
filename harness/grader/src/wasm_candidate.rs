@@ -501,7 +501,11 @@ impl WasmCandidate {
                 self.epoch_trapped = true;
             }
             self.last_frame_trapped = true;
-            eprintln!("[{}] run_frame trap: {e}", self.label);
+            if self.label == "reference" {
+                eprintln!("oracle: reference runtime trapped (backtrace redacted)");
+            } else {
+                eprintln!("[{}] run_frame trap: {e}", self.label);
+            }
             return false;
         }
         if self.consume_fuel {
@@ -655,6 +659,18 @@ impl Reference for WasmCandidate {
         };
         let mem = self.memory.data(&self.store);
         if end > mem.len() {
+            return;
+        }
+        // Disjointness guard: audio buffer [ptr..end) must be strictly disjoint from
+        // both the full 8 MiB ROM staging buffer and the 256×240×2 framebuffer.
+        let rom_lo = self.rom_buf_ptr as usize;
+        let rom_hi = rom_lo.saturating_add(MAX_ROM);
+        if ptr < rom_hi && rom_lo < end {
+            return;
+        }
+        let fb_lo = self.fb_ptr as usize;
+        let fb_hi = fb_lo.saturating_add(NES_PIXELS * 2);
+        if ptr < fb_hi && fb_lo < end {
             return;
         }
         let src = &mem[ptr..end];
@@ -849,11 +865,49 @@ mod tests {
 
     #[test]
     fn huge_audio_samples_is_capped_without_oom() {
-        let wasm = build_test_wasm(44_100, 100_000_000, 65_536, &[], false);
+        let wasm = build_test_wasm(44_100, 100_000_000, 8_704_000, &[], false);
         let mut c = WasmCandidate::new(&wasm, "huge-aud".into(), 50_000_000, 50_000_000).unwrap();
         c.load_rom(&[0u8; 64]).unwrap();
         let samples = c.drain_audio();
         assert_eq!(samples.len(), MAX_AUDIO_SAMPLES_PER_FRAME);
+    }
+
+    #[test]
+    fn audio_buffer_disjointness_from_rom_and_framebuffer_enforced() {
+        // build_test_wasm layout (160 pages = 10_485_760 B):
+        //   ROM buffer : [65_536 .. 8_454_144)   (8 MiB)
+        //   Framebuffer: [8_519_680 .. 8_642_560) (256*240*2 B)
+        for (label, ptr, samples) in [
+            ("rom_start", 65_536i32, 735i32),
+            ("rom_tail_overlap", 65_536 + (MAX_ROM as i32) - 4, 16),
+            ("fb_start", 8_519_680, 735),
+            ("fb_leading_overlap", 8_519_680 - 4, 16),
+            ("fb_tail_overlap", 8_519_680 + (NES_PIXELS as i32 * 2) - 2, 16),
+            ("oom_tail", 10_485_760 - 16, 16),
+        ] {
+            let wasm = build_test_wasm(44_100, samples, ptr, &[], false);
+            let mut c = WasmCandidate::new(&wasm, label.into(), 50_000_000, 50_000_000).unwrap();
+            c.load_rom(&[0u8; 64]).unwrap();
+            let got = c.drain_audio();
+            assert!(
+                got.is_empty(),
+                "{label}: overlapping/OOB audio buffer ptr={ptr} samples={samples} must be rejected, got {} samples",
+                got.len()
+            );
+        }
+
+        // Adjacent right after framebuffer end & strictly in-bounds MUST succeed
+        for (label, ptr, samples) in [
+            ("just_after_fb", 8_519_680 + (NES_PIXELS as i32 * 2), 735i32),
+            ("disjoint_high", 8_704_000, 735),
+            ("between_rom_and_fb", 65_536 + (MAX_ROM as i32), 735),
+        ] {
+            let wasm = build_test_wasm(44_100, samples, ptr, &[], false);
+            let mut c = WasmCandidate::new(&wasm, label.into(), 50_000_000, 50_000_000).unwrap();
+            c.load_rom(&[0u8; 64]).unwrap();
+            let got = c.drain_audio();
+            assert_eq!(got.len(), samples as usize, "{label}: disjoint audio buffer should succeed");
+        }
     }
 
     #[test]

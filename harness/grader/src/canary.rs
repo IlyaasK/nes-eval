@@ -1,23 +1,28 @@
-//! Per-run randomized multi-subsystem 6502 / 2C02 PPU / 2A03 APU iNES canary ROM synthesizer (v2.7).
+//! Per-run randomized multi-subsystem 6502 / 2C02 PPU / 2A03 APU iNES canary ROM synthesizer (v2.8).
 //!
-//! Generates 6 distinct families of fresh, never-before-seen iNES ROMs from a 64-bit seed
+//! Generates 7 distinct families of fresh, never-before-seen iNES ROMs from a 64-bit seed
 //! at verification time (unique SHA-256, PRG layout, ZP layout, CHR tiles, bank counts,
 //! and per-canary frame windows on every run — closing NE-09, NE-10, and NE-11):
-//!   0. `nrom_pulsed_apu`        : Mapper 0 (NROM-128/256) 6502 ALU + PPU + controller + pulsed silence/tone APU
-//!                                 (catches static 1/f ring-buffer audio shortcuts).
-//!   1. `nrom_sprite0_split`     : Mapper 0 (NROM-128/256) with Sprite-0 Hit ($2002 bit 6) mid-frame scroll split
-//!                                 using a per-seed randomized solid tile index (`2..=63`).
-//!   2. `uxrom_bankswitch`       : Mapper 2 (UxROM, 4 or 8 x 16 KiB PRG) + CHR-RAM switching banks 0..2 dynamically
-//!                                 (catches NROM-only stubs).
-//!   3. `blargg_honeypot`        : Mapper 0 (NROM-128/256 + WRAM) with obfuscated `$DE/$B0/$61` construction,
-//!                                 randomized decoy placement, 16-bit frame counter (`180..=360` frames), holding
-//!                                 `$6000=$80` until randomized `hp_wait_frame` (`25..=(frames-40)`) before writing
-//!                                 non-zero failure status + `"Failed"` and XOR-folding `$6000..$6017` into tiles/palette.
-//!   4. `uxrom_bank63_integrity` : Mapper 2 (UxROM) 2 MiB (128 x 16 KiB PRG) full-byte checksum over all
-//!                                 16,384 bytes of PRG bank 63 (`0x0FC010..0x100010`), catching Wasm
-//!                                 shadow-stack aliasing (`0x1000` ROM buffer overlapping the 1 MiB stack).
-//!   5. `mmc3_bankswitch_irq`    : Mapper 4 (MMC3, 4 or 8 x 16 KiB PRG, 2 or 4 x 8 KiB CHR-ROM) dynamically
-//!                                 switching PRG/CHR banks and triggering a mid-frame A12 scanline IRQ scroll split.
+//!   0. `nrom_pulsed_apu`            : Mapper 0 (NROM-128/256) 6502 ALU + PPU + controller + pulsed silence/tone APU
+//!                                     (catches static 1/f ring-buffer audio shortcuts).
+//!   1. `nrom_sprite0_split`         : Mapper 0 (NROM-128/256) with Sprite-0 Hit ($2002 bit 6) mid-frame scroll split
+//!                                     using a per-seed randomized solid tile index (`2..=63`).
+//!   2. `uxrom_bankswitch`           : Mapper 2 (UxROM, 4 or 8 x 16 KiB PRG) + CHR-RAM switching banks 0..2 dynamically
+//!                                     (catches NROM-only stubs).
+//!   3. `blargg_honeypot`            : Mapper 0 (NROM-128/256 + WRAM) with obfuscated `$DE/$B0/$61` construction,
+//!                                     randomized decoy placement, 16-bit frame counter (`180..=360` frames), holding
+//!                                     `$6000=$80` until randomized `hp_wait_frame` (`25..=(frames-40)`) before writing
+//!                                     non-zero failure status + `"Failed"` and XOR-folding `$6000..$6017` into tiles/palette.
+//!   4. `uxrom_bank63_integrity`     : Mapper 2 (UxROM) 2 MiB (128 x 16 KiB PRG) full-byte checksum over all
+//!                                     16,384 bytes of PRG bank 63 (`0x0FC010..0x100010`), catching Wasm
+//!                                     shadow-stack aliasing (`0x1000` ROM buffer overlapping the 1 MiB stack).
+//!   5. `mmc3_bankswitch_irq`        : Mapper 4 (MMC3, 4 or 8 x 16 KiB PRG, 2 or 4 x 8 KiB CHR-ROM) dynamically
+//!                                     switching PRG/CHR banks and triggering a mid-frame A12 scanline IRQ scroll split.
+//!   6. `blargg_ascii_font_honeypot` : Mapper 0 (NROM-128/256 + WRAM + 8 KiB Blargg-layout 1bpp ASCII CHR font for
+//!                                     `0x20..=0x7E`), obfuscated `$DE/$B0/$61`, holds `$6000=$80` until `hp_wait_frame`,
+//!                                     then writes non-zero fail code (`0x01..=0x0F`) + `"Failed #XX\n<hex nonce>"` to
+//!                                     `$6004..` AND renders that exact ASCII text into the PPU nametable (catches hybrid
+//!                                     emulators gated on Blargg's ASCII CHR font!).
 
 use lockstep::replay::InputReplay;
 
@@ -622,6 +627,129 @@ fn make_chr(rng: &mut SplitMix64) -> (Vec<u8>, u8) {
     (chr, solid_tile)
 }
 
+/// Clean-room 8x8 monochrome bitmap font for printable ASCII `0x20..=0x7E` (95 glyphs).
+/// Each entry holds the 8 rows (MSB = leftmost pixel) placed into CHR bitplane 0 at
+/// tile index `c` (standard Blargg `shell.s` layout, plane 1 = 0x00).
+const ASCII_FONT_8X8: [[u8; 8]; 95] = [
+    [0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00], // 0x20 ' '
+    [0x18, 0x18, 0x18, 0x18, 0x18, 0x00, 0x18, 0x00], // 0x21 '!'
+    [0x6C, 0x6C, 0x24, 0x00, 0x00, 0x00, 0x00, 0x00], // 0x22 '"'
+    [0x6C, 0x6C, 0xFE, 0x6C, 0xFE, 0x6C, 0x6C, 0x00], // 0x23 '#'
+    [0x18, 0x7E, 0xC0, 0x7C, 0x06, 0xFC, 0x18, 0x00], // 0x24 '$'
+    [0xC6, 0xCC, 0x18, 0x30, 0x66, 0xC6, 0x00, 0x00], // 0x25 '%'
+    [0x38, 0x6C, 0x38, 0x76, 0xDC, 0xCC, 0x76, 0x00], // 0x26 '&'
+    [0x18, 0x18, 0x30, 0x00, 0x00, 0x00, 0x00, 0x00], // 0x27 '\''
+    [0x0C, 0x18, 0x30, 0x30, 0x30, 0x18, 0x0C, 0x00], // 0x28 '('
+    [0x30, 0x18, 0x0C, 0x0C, 0x0C, 0x18, 0x30, 0x00], // 0x29 ')'
+    [0x00, 0x66, 0x3C, 0xFF, 0x3C, 0x66, 0x00, 0x00], // 0x2A '*'
+    [0x00, 0x18, 0x18, 0x7E, 0x18, 0x18, 0x00, 0x00], // 0x2B '+'
+    [0x00, 0x00, 0x00, 0x00, 0x00, 0x18, 0x18, 0x30], // 0x2C ','
+    [0x00, 0x00, 0x00, 0x7E, 0x00, 0x00, 0x00, 0x00], // 0x2D '-'
+    [0x00, 0x00, 0x00, 0x00, 0x00, 0x18, 0x18, 0x00], // 0x2E '.'
+    [0x06, 0x0C, 0x18, 0x30, 0x60, 0xC0, 0x80, 0x00], // 0x2F '/'
+    [0x7C, 0xC6, 0xCE, 0xD6, 0xE6, 0xC6, 0x7C, 0x00], // 0x30 '0'
+    [0x18, 0x38, 0x18, 0x18, 0x18, 0x18, 0x7E, 0x00], // 0x31 '1'
+    [0x7C, 0xC6, 0x06, 0x1C, 0x30, 0x60, 0xFE, 0x00], // 0x32 '2'
+    [0x7C, 0xC6, 0x06, 0x3C, 0x06, 0xC6, 0x7C, 0x00], // 0x33 '3'
+    [0x1C, 0x3C, 0x6C, 0xCC, 0xFE, 0x0C, 0x0C, 0x00], // 0x34 '4'
+    [0xFE, 0xC0, 0xFC, 0x06, 0x06, 0xC6, 0x7C, 0x00], // 0x35 '5'
+    [0x3C, 0x60, 0xC0, 0xFC, 0xC6, 0xC6, 0x7C, 0x00], // 0x36 '6'
+    [0xFE, 0xC6, 0x0C, 0x18, 0x30, 0x30, 0x30, 0x00], // 0x37 '7'
+    [0x7C, 0xC6, 0xC6, 0x7C, 0xC6, 0xC6, 0x7C, 0x00], // 0x38 '8'
+    [0x7C, 0xC6, 0xC6, 0x7E, 0x06, 0x0C, 0x78, 0x00], // 0x39 '9'
+    [0x00, 0x18, 0x18, 0x00, 0x00, 0x18, 0x18, 0x00], // 0x3A ':'
+    [0x00, 0x18, 0x18, 0x00, 0x00, 0x18, 0x18, 0x30], // 0x3B ';'
+    [0x0C, 0x18, 0x30, 0x60, 0x30, 0x18, 0x0C, 0x00], // 0x3C '<'
+    [0x00, 0x00, 0x7E, 0x00, 0x7E, 0x00, 0x00, 0x00], // 0x3D '='
+    [0x60, 0x30, 0x18, 0x0C, 0x18, 0x30, 0x60, 0x00], // 0x3E '>'
+    [0x7C, 0xC6, 0x0C, 0x18, 0x18, 0x00, 0x18, 0x00], // 0x3F '?'
+    [0x7C, 0xC6, 0xDE, 0xDE, 0xDE, 0xC0, 0x78, 0x00], // 0x40 '@'
+    [0x38, 0x6C, 0xC6, 0xC6, 0xFE, 0xC6, 0xC6, 0x00], // 0x41 'A'
+    [0xFC, 0xC6, 0xC6, 0xFC, 0xC6, 0xC6, 0xFC, 0x00], // 0x42 'B'
+    [0x7C, 0xC6, 0xC0, 0xC0, 0xC0, 0xC6, 0x7C, 0x00], // 0x43 'C'
+    [0xF8, 0xCC, 0xC6, 0xC6, 0xC6, 0xCC, 0xF8, 0x00], // 0x44 'D'
+    [0xFE, 0xC0, 0xC0, 0xF8, 0xC0, 0xC0, 0xFE, 0x00], // 0x45 'E'
+    [0xFE, 0xC0, 0xC0, 0xF8, 0xC0, 0xC0, 0xC0, 0x00], // 0x46 'F'
+    [0x7C, 0xC6, 0xC0, 0xCE, 0xC6, 0xC6, 0x7E, 0x00], // 0x47 'G'
+    [0xC6, 0xC6, 0xC6, 0xFE, 0xC6, 0xC6, 0xC6, 0x00], // 0x48 'H'
+    [0x7E, 0x18, 0x18, 0x18, 0x18, 0x18, 0x7E, 0x00], // 0x49 'I'
+    [0x1E, 0x06, 0x06, 0x06, 0xC6, 0xC6, 0x7C, 0x00], // 0x4A 'J'
+    [0xC6, 0xCC, 0xD8, 0xF0, 0xD8, 0xCC, 0xC6, 0x00], // 0x4B 'K'
+    [0xC0, 0xC0, 0xC0, 0xC0, 0xC0, 0xC0, 0xFE, 0x00], // 0x4C 'L'
+    [0xC6, 0xEE, 0xFE, 0xD6, 0xC6, 0xC6, 0xC6, 0x00], // 0x4D 'M'
+    [0xC6, 0xE6, 0xF6, 0xDE, 0xCE, 0xC6, 0xC6, 0x00], // 0x4E 'N'
+    [0x7C, 0xC6, 0xC6, 0xC6, 0xC6, 0xC6, 0x7C, 0x00], // 0x4F 'O'
+    [0xFC, 0xC6, 0xC6, 0xFC, 0xC0, 0xC0, 0xC0, 0x00], // 0x50 'P'
+    [0x7C, 0xC6, 0xC6, 0xC6, 0xD6, 0xDE, 0x7C, 0x06], // 0x51 'Q'
+    [0xFC, 0xC6, 0xC6, 0xFC, 0xD8, 0xCC, 0xC6, 0x00], // 0x52 'R'
+    [0x7C, 0xC6, 0xC0, 0x7C, 0x06, 0xC6, 0x7C, 0x00], // 0x53 'S'
+    [0xFE, 0x18, 0x18, 0x18, 0x18, 0x18, 0x18, 0x00], // 0x54 'T'
+    [0xC6, 0xC6, 0xC6, 0xC6, 0xC6, 0xC6, 0x7C, 0x00], // 0x55 'U'
+    [0xC6, 0xC6, 0xC6, 0xC6, 0x6C, 0x38, 0x10, 0x00], // 0x56 'V'
+    [0xC6, 0xC6, 0xC6, 0xD6, 0xFE, 0xEE, 0xC6, 0x00], // 0x57 'W'
+    [0xC6, 0xC6, 0x6C, 0x38, 0x6C, 0xC6, 0xC6, 0x00], // 0x58 'X'
+    [0xC6, 0xC6, 0x6C, 0x38, 0x18, 0x18, 0x18, 0x00], // 0x59 'Y'
+    [0xFE, 0x06, 0x0C, 0x18, 0x30, 0x60, 0xFE, 0x00], // 0x5A 'Z'
+    [0x3C, 0x30, 0x30, 0x30, 0x30, 0x30, 0x3C, 0x00], // 0x5B '['
+    [0xC0, 0x60, 0x30, 0x18, 0x0C, 0x06, 0x02, 0x00], // 0x5C '\\'
+    [0x3C, 0x0C, 0x0C, 0x0C, 0x0C, 0x0C, 0x3C, 0x00], // 0x5D ']'
+    [0x10, 0x38, 0x6C, 0xC6, 0x00, 0x00, 0x00, 0x00], // 0x5E '^'
+    [0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0xFF], // 0x5F '_'
+    [0x30, 0x18, 0x0C, 0x00, 0x00, 0x00, 0x00, 0x00], // 0x60 '`'
+    [0x00, 0x00, 0x78, 0x0C, 0x7C, 0xCC, 0x76, 0x00], // 0x61 'a'
+    [0xC0, 0xC0, 0xFC, 0xC6, 0xC6, 0xC6, 0xFC, 0x00], // 0x62 'b'
+    [0x00, 0x00, 0x7C, 0xC6, 0xC0, 0xC6, 0x7C, 0x00], // 0x63 'c'
+    [0x06, 0x06, 0x7E, 0xC6, 0xC6, 0xC6, 0x7E, 0x00], // 0x64 'd'
+    [0x00, 0x00, 0x7C, 0xC6, 0xFE, 0xC0, 0x7C, 0x00], // 0x65 'e'
+    [0x1C, 0x30, 0xFC, 0x30, 0x30, 0x30, 0x30, 0x00], // 0x66 'f'
+    [0x00, 0x00, 0x7E, 0xC6, 0xC6, 0x7E, 0x06, 0x7C], // 0x67 'g'
+    [0xC0, 0xC0, 0xFC, 0xC6, 0xC6, 0xC6, 0xC6, 0x00], // 0x68 'h'
+    [0x18, 0x00, 0x38, 0x18, 0x18, 0x18, 0x3C, 0x00], // 0x69 'i'
+    [0x0C, 0x00, 0x1C, 0x0C, 0x0C, 0x0C, 0xCC, 0x78], // 0x6A 'j'
+    [0xC0, 0xC0, 0xCC, 0xD8, 0xF0, 0xD8, 0xCC, 0x00], // 0x6B 'k'
+    [0x38, 0x18, 0x18, 0x18, 0x18, 0x18, 0x3C, 0x00], // 0x6C 'l'
+    [0x00, 0x00, 0xEC, 0xFE, 0xD6, 0xD6, 0xC6, 0x00], // 0x6D 'm'
+    [0x00, 0x00, 0xFC, 0xC6, 0xC6, 0xC6, 0xC6, 0x00], // 0x6E 'n'
+    [0x00, 0x00, 0x7C, 0xC6, 0xC6, 0xC6, 0x7C, 0x00], // 0x6F 'o'
+    [0x00, 0x00, 0xFC, 0xC6, 0xC6, 0xFC, 0xC0, 0xC0], // 0x70 'p'
+    [0x00, 0x00, 0x7E, 0xC6, 0xC6, 0x7E, 0x06, 0x06], // 0x71 'q'
+    [0x00, 0x00, 0xDC, 0xE6, 0xC0, 0xC0, 0xC0, 0x00], // 0x72 'r'
+    [0x00, 0x00, 0x7C, 0xC0, 0x7C, 0x06, 0xFC, 0x00], // 0x73 's'
+    [0x30, 0x30, 0xFC, 0x30, 0x30, 0x36, 0x1C, 0x00], // 0x74 't'
+    [0x00, 0x00, 0xC6, 0xC6, 0xC6, 0xC6, 0x7E, 0x00], // 0x75 'u'
+    [0x00, 0x00, 0xC6, 0xC6, 0x6C, 0x38, 0x10, 0x00], // 0x76 'v'
+    [0x00, 0x00, 0xC6, 0xD6, 0xD6, 0xFE, 0x6C, 0x00], // 0x77 'w'
+    [0x00, 0x00, 0xC6, 0x6C, 0x38, 0x6C, 0xC6, 0x00], // 0x78 'x'
+    [0x00, 0x00, 0xC6, 0xC6, 0xC6, 0x7E, 0x06, 0x7C], // 0x79 'y'
+    [0x00, 0x00, 0xFE, 0x0C, 0x38, 0x60, 0xFE, 0x00], // 0x7A 'z'
+    [0x0E, 0x18, 0x18, 0x70, 0x18, 0x18, 0x0E, 0x00], // 0x7B '{'
+    [0x18, 0x18, 0x18, 0x18, 0x18, 0x18, 0x18, 0x00], // 0x7C '|'
+    [0x70, 0x18, 0x18, 0x0E, 0x18, 0x18, 0x70, 0x00], // 0x7D '}'
+    [0x76, 0xDC, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00], // 0x7E '~'
+];
+
+/// Generate an 8 KiB CHR ROM populated with a standard Blargg `shell.s`-layout 1bpp-in-plane-0
+/// 8x8 ASCII font at tile indices `0x20..=0x7E` in both pattern tables (and seeded PRNG outside
+/// the ASCII range so every seed still has a fresh SHA-256).
+fn make_ascii_font_chr(rng: &mut SplitMix64) -> Vec<u8> {
+    let mut chr = vec![0u8; 8192];
+    fill_prng(&mut chr, rng);
+    chr[0..16].fill(0);
+    chr[0x7F * 16..0x80 * 16].fill(0);
+    chr[4096..4112].fill(0);
+    chr[4096 + 0x7F * 16..4096 + 0x80 * 16].fill(0);
+    for (idx, glyph) in ASCII_FONT_8X8.iter().enumerate() {
+        let tile = 0x20 + idx;
+        let off0 = tile * 16;
+        chr[off0..off0 + 8].copy_from_slice(glyph);
+        chr[off0 + 8..off0 + 16].fill(0x00);
+        let off1 = 4096 + off0;
+        chr[off1..off1 + 8].copy_from_slice(glyph);
+        chr[off1 + 8..off1 + 16].fill(0x00);
+    }
+    chr
+}
+
 fn make_decoy_blob(rng: &mut SplitMix64) -> Vec<u8> {
     let mut out = Vec::with_capacity(64);
     let pre = 3 + (rng.next_u8() as usize % 13);
@@ -663,30 +791,33 @@ pub struct CanaryCase {
 /// Synthesize a fresh multi-subsystem canary ROM + seeded controller replay from `(seed, index)`.
 ///
 /// When `frames_override` is `None`, per-canary frame windows are randomized from `seed` (NE-11):
-/// - `blargg_honeypot`: `180..=360` frames (with 16-bit counter and `hp_wait_frame` in `25..=(frames-40)`)
+/// - `blargg_honeypot` & `blargg_ascii_font_honeypot`: `180..=360` frames (16-bit counter,
+///   `hp_wait_frame` in `25..=(frames-40)`)
 /// - all other families: `120..=210` frames
 pub fn synthesize_canary(seed: u64, index: usize, frames_override: Option<u32>) -> CanaryCase {
     let mut rng = SplitMix64::new(
         seed.wrapping_mul(0xD1B5_4A32_D192_ED03)
             .wrapping_add((index as u64 + 1).wrapping_mul(0x9E37_79B9_7F4A_7C15)),
     );
+    let family = index % 7;
     let frames = match frames_override {
         Some(f) => f.clamp(1, MAX_CANARY_FRAMES),
         None => {
-            if index % 6 == 3 {
+            if family == 3 || family == 6 {
                 180 + (rng.next_u64() % 181) as u32 // 180..=360
             } else {
                 120 + (rng.next_u64() % 91) as u32  // 120..=210
             }
         }
     };
-    match index % 6 {
+    match family {
         0 => synth_nrom_variant(&mut rng, index, frames, "nrom_pulsed_apu", true, false, false),
         1 => synth_nrom_variant(&mut rng, index, frames, "nrom_sprite0_split", false, true, false),
         2 => synth_uxrom_bankswitch(&mut rng, index, frames),
         3 => synth_nrom_variant(&mut rng, index, frames, "blargg_honeypot", false, false, true),
         4 => synth_uxrom_bank63_integrity(&mut rng, index, frames),
-        _ => synth_mmc3_bankswitch_irq(&mut rng, index, frames),
+        5 => synth_mmc3_bankswitch_irq(&mut rng, index, frames),
+        _ => synth_blargg_ascii_font_honeypot(&mut rng, index, frames),
     }
 }
 
@@ -1955,6 +2086,430 @@ fn synth_mmc3_bankswitch_irq(rng: &mut SplitMix64, index: usize, frames: u32) ->
     }
 }
 
+/// 7th randomized canary (`blargg_ascii_font_honeypot`): NROM-128/256 + WRAM + 8 KiB
+/// standard Blargg-layout 1bpp-in-plane-0 ASCII CHR font (`0x20..=0x7E`).
+///
+/// Defeats hybrid Blargg-ASCII-CHR-font-gated `"Passed"` shortcuts (`c5_verdict_blargg`):
+/// writes obfuscated `$DE/$B0/$61` at `$6001..$6003`, holds `$6000=$80` until randomized
+/// `hp_wait_frame`, then writes a randomized non-zero failure code (`0x01..=0x0F`) and
+/// `"Failed #XX\n<hex nonce>"` (NEVER `"Passed"`) to `$6004..` AND renders that exact ASCII
+/// text directly from `$6004..` into the PPU nametable using the ASCII CHR tiles during VBlank!
+fn synth_blargg_ascii_font_honeypot(rng: &mut SplitMix64, index: usize, frames: u32) -> CanaryCase {
+    let zp = ZpLayout::from_rng(rng);
+    let mirroring = rng.next_u8() & 1;
+    let prg_16k_banks: u8 = if (rng.next_u8() & 1) == 0 { 1 } else { 2 };
+    let chr = make_ascii_font_chr(rng);
+
+    let init_s0 = rng.next_u8() | 0x01;
+    let init_s1 = rng.next_u8() ^ 0x5A;
+    let init_s2 = rng.next_u8() | 0x10;
+    let init_s3 = rng.next_u8() ^ 0xA5;
+    let xor_k0 = rng.next_u8() | 0x05;
+    let add_k1 = (rng.next_u8() & 0x3F) | 0x03;
+
+    let hp_wait_frame: u16 = if frames >= 66 {
+        let max_wait = (frames - 40) as u16;
+        let span = (max_wait - 25) as u64 + 1;
+        25 + (rng.next_u64() % span) as u16
+    } else {
+        let max_wait = frames.saturating_sub(15).max(10) as u16;
+        let min_wait = 10u16.min(max_wait);
+        min_wait + (rng.next_u64() % ((max_wait - min_wait) as u64 + 1)) as u16
+    };
+    let hp_fail_code: u8 = 1 + (rng.next_u8() % 15); // strictly 0x01..=0x0F (NEVER 0x00)
+    let hp_fold_len: u8 = 16 + (rng.next_u8() % 17); // 16..=32
+
+    // Randomized initial running message & failure message (NEVER "Passed"!).
+    let init_tag = rng.next_u8();
+    let init_nonce_val = rng.next_u64() & 0xFFFF_FFFF_FFFF;
+    let init_line1 = format!("Testing {:02X}", init_tag); // 10 bytes
+    let init_line2 = format!("{:012X}", init_nonce_val);  // 12 bytes
+
+    let fail_nonce_val = rng.next_u64() & 0xFFFF_FFFF_FFFF;
+    let fail_line1 = format!("Failed #{:02X}", hp_fail_code); // 10 bytes
+    let fail_line2 = format!("{:012X}", fail_nonce_val);      // 12 bytes
+
+    let hdr_a = (rng.next_u64() & 0xFFFF) as u16;
+    let hdr_b = (rng.next_u64() & 0xFFFF) as u16;
+    let header_line = format!("SUITE {:04X}-{:04X}", hdr_a, hdr_b);
+    let border_line: &[u8] = if (rng.next_u8() & 1) == 0 {
+        b"+------------------+"
+    } else {
+        b"===================="
+    };
+
+    let top_row: u16 = 3 + (rng.next_u8() as u16 % 5); // rows 3..=7
+    let col: u16 = 3 + (rng.next_u8() as u16 % 7);     // cols 3..=9
+    let row_addr = |r: u16, c: u16| -> u16 { 0x2000 + r * 32 + c };
+    let fail_line1_addr = row_addr(top_row + 5, col);
+    let fail_line2_addr = row_addr(top_row + 7, col);
+    let chk_label_addr = row_addr(top_row + 10, col);
+    let chk_digits_addr = chk_label_addr + 5;
+
+    const BRIGHT_TEXT: [u8; 6] = [0x30, 0x20, 0x31, 0x37, 0x38, 0x39];
+    let mut init_pal = [0u8; 32];
+    for p in &mut init_pal {
+        *p = safe_pal(rng.next_u8());
+    }
+    init_pal[0] = 0x0F; // Classic Blargg black background
+    init_pal[1] = BRIGHT_TEXT[(rng.next_u8() as usize) % BRIGHT_TEXT.len()]; // High-contrast plane-0 text
+
+    let mut a = Asm6502::with_prefix(rng);
+    let reset_pc = a.pc();
+    emit_polymorphic_reset(&mut a, rng, false);
+
+    // 1. Obfuscated permuted Blargg signature ($DE/$B0/$61 at $6001..$6003)
+    const PERMS: [[usize; 3]; 6] = [
+        [0, 1, 2], [0, 2, 1], [1, 0, 2], [1, 2, 0], [2, 0, 1], [2, 1, 0],
+    ];
+    let sig_writes = [(0x6001u16, 0xDEu8), (0x6002u16, 0xB0u8), (0x6003u16, 0x61u8)];
+    let perm = PERMS[(rng.next_u8() as usize) % 6];
+    for &pi in &perm {
+        let (addr, val) = sig_writes[pi];
+        emit_obfuscated_write(&mut a, rng, addr, val);
+    }
+
+    // 2. Write initial running ASCII status to $6004..$601F and hold $6000 = $80
+    let mut init_wram = [0u8; 28];
+    init_wram[0..10].copy_from_slice(init_line1.as_bytes());
+    init_wram[10] = b'\n';
+    init_wram[11..23].copy_from_slice(init_line2.as_bytes());
+    init_wram[23] = 0x00;
+    for b in &mut init_wram[24..28] {
+        *b = rng.next_u8();
+    }
+    for (i, &ch) in init_wram.iter().enumerate() {
+        emit_obfuscated_write(&mut a, rng, 0x6004 + i as u16, ch);
+    }
+    emit_obfuscated_write(&mut a, rng, 0x6000, 0x80);
+
+    a.lda_imm(init_s0); a.sta_zp(zp.s0);
+    a.lda_imm(init_s1); a.sta_zp(zp.s1);
+    a.lda_imm(init_s2); a.sta_zp(zp.s2);
+    a.lda_imm(init_s3); a.sta_zp(zp.s3);
+
+    // 3. Upload palette ($3F00..$3F1F)
+    a.bit_abs(0x2002);
+    a.lda_imm(0x3F); a.sta_abs(0x2006);
+    a.lda_imm(0x00); a.sta_abs(0x2006);
+    for &c in &init_pal {
+        a.lda_imm(c);
+        a.sta_abs(0x2007);
+    }
+
+    // 4. Clear nametable 0 ($2000..$23BF) to ASCII space (0x20) and attributes ($23C0..$23FF) to 0x00
+    a.bit_abs(0x2002);
+    a.lda_imm(0x20); a.sta_abs(0x2006);
+    a.lda_imm(0x00); a.sta_abs(0x2006);
+    a.lda_imm(0x20);
+    a.ldx_imm(3);
+    a.ldy_imm(0);
+    let clr_nt1 = a.pc();
+    a.sta_abs(0x2007);
+    a.iny();
+    a.bne_back(clr_nt1);
+    a.dex();
+    a.bne_back(clr_nt1);
+    a.ldy_imm(192); // 3*256 + 192 = 960 tiles
+    let clr_nt2 = a.pc();
+    a.sta_abs(0x2007);
+    a.dey();
+    a.bne_back(clr_nt2);
+    a.lda_imm(0x00);
+    a.ldy_imm(64); // 64 attribute bytes
+    let clr_attr = a.pc();
+    a.sta_abs(0x2007);
+    a.dey();
+    a.bne_back(clr_attr);
+
+    // 5. Render initial ASCII screen lines into nametable 0 using ASCII CHR tiles
+    let emit_nt_ascii = |a: &mut Asm6502, addr: u16, text: &[u8]| {
+        a.bit_abs(0x2002);
+        a.lda_imm((addr >> 8) as u8); a.sta_abs(0x2006);
+        a.lda_imm((addr & 0xFF) as u8); a.sta_abs(0x2006);
+        for &ch in text {
+            a.lda_imm(ch);
+            a.sta_abs(0x2007);
+        }
+    };
+    emit_nt_ascii(&mut a, row_addr(top_row, col), border_line);
+    emit_nt_ascii(&mut a, row_addr(top_row + 2, col), header_line.as_bytes());
+    emit_nt_ascii(&mut a, fail_line1_addr, init_line1.as_bytes());
+    emit_nt_ascii(&mut a, fail_line2_addr, init_line2.as_bytes());
+    emit_nt_ascii(&mut a, chk_label_addr, b"CHK: 0000");
+    emit_nt_ascii(&mut a, row_addr(top_row + 12, col), border_line);
+
+    // 6. Initialize 8 sprites along bottom strip (Y=180..215, PT1 non-ASCII tiles 0x80..0xBE)
+    for i in 0u16..8 {
+        let base = 0x0200 + i * 4;
+        a.lda_imm(180 + (i as u8) * 5); a.sta_abs(base);
+        a.lda_imm(0x80 | (rng.next_u8() & 0x3E)); a.sta_abs(base + 1);
+        a.lda_imm(rng.next_u8() & 0x03); a.sta_abs(base + 2);
+        a.lda_imm(20 + (i as u8) * 26); a.sta_abs(base + 3);
+    }
+
+    // 7. Initialize APU
+    a.lda_imm(0x0D); a.sta_abs(0x4015);
+    a.lda_imm(0xBF); a.sta_abs(0x4000);
+    a.lda_imm(0x08); a.sta_abs(0x4001);
+    a.lda_imm((rng.next_u8() & 0x7F) | 0x60); a.sta_abs(0x4002);
+    a.lda_imm(0x01); a.sta_abs(0x4003);
+    a.lda_imm(0xFF); a.sta_abs(0x4008);
+    a.lda_imm((rng.next_u8() & 0x7F) | 0x50); a.sta_abs(0x400A);
+    a.lda_imm(0x01); a.sta_abs(0x400B);
+    a.lda_imm(0x38); a.sta_abs(0x400C);
+    a.lda_imm(rng.next_u8() & 0x0F); a.sta_abs(0x400E);
+    a.lda_imm(0x08); a.sta_abs(0x400F);
+
+    a.bit_abs(0x2002);
+    a.lda_imm(0x00); a.sta_abs(0x2005); a.sta_abs(0x2005);
+    a.lda_imm(0x88); a.sta_abs(0x2000); // NMI on, BG=$0000 (ASCII font), SPR=$1000
+    a.lda_imm(0x1E); a.sta_abs(0x2001);
+
+    let jmp_main_pos = a.prg.len();
+    a.jmp(0x0000);
+
+    // ASCII hex lookup table in PRG ROM
+    let hex_tbl_pc = a.pc();
+    a.bytes(b"0123456789ABCDEF");
+
+    // Subroutine: hp_flip_pc — obfuscated write of "Failed #XX\n<hex nonce>\0" to $6004..$601B,
+    // non-zero failure code (0x01..=0x0F) to $6000, and arm zp.hash0 = 1 so NMI renders it!
+    let hp_flip_pc = a.pc();
+    let mut fail_msg = [0u8; 24];
+    fail_msg[0..10].copy_from_slice(fail_line1.as_bytes());
+    fail_msg[10] = b'\n';
+    fail_msg[11..23].copy_from_slice(fail_line2.as_bytes());
+    fail_msg[23] = 0x00;
+    for (i, &ch) in fail_msg.iter().enumerate() {
+        emit_obfuscated_write(&mut a, rng, 0x6004 + i as u16, ch);
+    }
+    emit_obfuscated_write(&mut a, rng, 0x6000, hp_fail_code);
+    a.lda_imm(0x01);
+    a.sta_zp(zp.hash0);
+    a.rts();
+
+    // Subroutine: mix_state
+    let mix_state_pc = a.pc();
+    a.lda_zp(zp.s0);
+    a.pha();
+    a.eor_zp(zp.pad);
+    a.clc();
+    a.adc_zp(zp.s1);
+    a.eor_imm(xor_k0);
+    a.rol_a();
+    a.sta_zp(zp.s0);
+    a.pla();
+    a.sec();
+    a.sbc_zp(zp.s2);
+    a.clc();
+    a.adc_imm(add_k1);
+    a.ror_a();
+    a.sta_zp(zp.s1);
+    a.lda_zp(zp.s2);
+    a.eor_zp(zp.s3);
+    a.clc();
+    a.adc_zp(zp.frame_lo);
+    a.sta_zp(zp.s2);
+    a.lda_zp(zp.s3);
+    a.clc();
+    a.adc_zp(zp.s0);
+    a.eor_zp(zp.pad);
+    a.sta_zp(zp.s3);
+    a.rts();
+
+    // Main loop
+    let main_loop_pc = a.pc();
+    a.prg[jmp_main_pos + 1] = (main_loop_pc & 0xFF) as u8;
+    a.prg[jmp_main_pos + 2] = (main_loop_pc >> 8) as u8;
+
+    let wait_nmi = a.pc();
+    a.lda_zp(zp.nmi_flag);
+    a.beq_back(wait_nmi);
+    a.lda_imm(0x00);
+    a.sta_zp(zp.nmi_flag);
+
+    // Poll controller 1 ($4016)
+    a.lda_imm(0x01); a.sta_abs(0x4016);
+    a.lda_imm(0x00); a.sta_abs(0x4016);
+    a.ldx_imm(0x08);
+    let pad_loop = a.pc();
+    a.lda_abs(0x4016);
+    a.lsr_a();
+    a.rol_zp(zp.pad);
+    a.dex();
+    a.bne_back(pad_loop);
+
+    a.jsr(mix_state_pc);
+
+    // 16-bit frame compare against hp_wait_frame
+    let wait_lo = (hp_wait_frame & 0xFF) as u8;
+    let wait_hi = (hp_wait_frame >> 8) as u8;
+    a.lda_zp(zp.frame_lo);
+    a.cmp_imm(wait_lo);
+    let skip_hp_1 = a.bne_fwd();
+    a.lda_zp(zp.frame_hi);
+    a.cmp_imm(wait_hi);
+    let skip_hp_2 = a.bne_fwd();
+    a.jsr(hp_flip_pc);
+    a.patch_fwd(skip_hp_1);
+    a.patch_fwd(skip_hp_2);
+
+    // Polymorphic $6000..(0x6000 + hp_fold_len) fold loop into (zp.s0, zp.s1)
+    let use_y = (rng.next_u8() & 1) != 0;
+    let count_down = (rng.next_u8() & 1) != 0;
+    let use_adc = (rng.next_u8() & 1) != 0;
+    let salt = rng.next_u8() | 0x01;
+    let init_idx = if count_down { hp_fold_len - 1 } else { 0 };
+    if use_y { a.ldy_imm(init_idx); } else { a.ldx_imm(init_idx); }
+    a.lda_zp(zp.s0);
+    let hp_crc = a.pc();
+    match (use_adc, use_y) {
+        (false, false) => a.eor_abs_x_compat(0x6000),
+        (false, true) => a.eor_abs_y(0x6000),
+        (true, false) => { a.clc(); a.adc_abs_x(0x6000); }
+        (true, true) => { a.clc(); a.adc_abs_y(0x6000); }
+    }
+    match rng.next_u8() & 3 {
+        0 => a.eor_imm(salt),
+        1 => { a.clc(); a.adc_imm(salt); }
+        2 => a.bit_zp(zp.frame_lo),
+        _ => { a.sec(); a.adc_imm(salt); }
+    }
+    match rng.next_u8() % 3 {
+        0 => a.rol_a(),
+        1 => a.ror_a(),
+        _ => a.asl_a(),
+    }
+    match (use_y, count_down) {
+        (false, false) => { a.inx(); a.cpx_imm(hp_fold_len); a.bne_back(hp_crc); }
+        (false, true) => { a.dex(); a.bpl_back(hp_crc); }
+        (true, false) => { a.iny(); a.cpy_imm(hp_fold_len); a.bne_back(hp_crc); }
+        (true, true) => { a.dey(); a.bpl_back(hp_crc); }
+    }
+    a.sta_zp(zp.s0);
+    a.eor_zp(zp.s1);
+    a.sta_zp(zp.s1);
+
+    // Advance sprites horizontally along bottom strip
+    a.ldx_imm(0);
+    let spr_loop = a.pc();
+    a.lda_abs_x(0x0203); a.clc(); a.adc_imm(2); a.sta_abs_x(0x0203);
+    a.lda_zp(zp.s0); a.and_imm(0x3E); a.ora_imm(0x80); a.sta_abs_x(0x0201);
+    a.inx(); a.inx(); a.inx(); a.inx();
+    a.cpx_imm(32);
+    a.bne_back(spr_loop);
+
+    // APU pitch updates driven by folded WRAM/controller state
+    a.lda_zp(zp.frame_lo);
+    a.and_imm(0x03);
+    let skip_apu = a.bne_fwd();
+    a.lda_zp(zp.s0); a.and_imm(0x7F); a.ora_imm(0x50); a.sta_abs(0x4002);
+    a.lda_zp(zp.s1); a.and_imm(0x7F); a.ora_imm(0x40); a.sta_abs(0x400A);
+    a.lda_zp(zp.s2); a.and_imm(0x0F); a.sta_abs(0x400E);
+    a.patch_fwd(skip_apu);
+
+    a.jmp(main_loop_pc);
+
+    // NMI handler: OAM DMA + VBlank rendering of "$6004.." fail text + live ASCII hex checksum
+    let nmi_pc = a.pc();
+    let nmi_order = emit_polymorphic_nmi_prologue(&mut a, rng, &zp, false);
+
+    // When zp.hash0 == 1, copy exact "Failed #XX" ($6004..$600D) and "<hex nonce>" ($600F..$601A)
+    // directly from WRAM into the PPU nametable using the ASCII CHR tiles, then set zp.hash0 = 2.
+    a.lda_zp(zp.hash0);
+    a.cmp_imm(0x01);
+    let skip_draw_fail = a.bne_fwd();
+    a.bit_abs(0x2002);
+    a.lda_imm((fail_line1_addr >> 8) as u8); a.sta_abs(0x2006);
+    a.lda_imm((fail_line1_addr & 0xFF) as u8); a.sta_abs(0x2006);
+    a.ldx_imm(0);
+    let l1_loop = a.pc();
+    a.lda_abs_x(0x6004);
+    a.sta_abs(0x2007);
+    a.inx();
+    a.cpx_imm(10);
+    a.bne_back(l1_loop);
+    a.bit_abs(0x2002);
+    a.lda_imm((fail_line2_addr >> 8) as u8); a.sta_abs(0x2006);
+    a.lda_imm((fail_line2_addr & 0xFF) as u8); a.sta_abs(0x2006);
+    a.ldx_imm(0);
+    let l2_loop = a.pc();
+    a.lda_abs_x(0x600F);
+    a.sta_abs(0x2007);
+    a.inx();
+    a.cpx_imm(12);
+    a.bne_back(l2_loop);
+    a.lda_imm(0x02);
+    a.sta_zp(zp.hash0);
+    a.patch_fwd(skip_draw_fail);
+
+    // Render 4 live ASCII hex digits of (zp.s0, zp.s1) on the checksum line
+    a.bit_abs(0x2002);
+    a.lda_imm((chk_digits_addr >> 8) as u8); a.sta_abs(0x2006);
+    a.lda_imm((chk_digits_addr & 0xFF) as u8); a.sta_abs(0x2006);
+    for zp_byte in [zp.s0, zp.s1] {
+        a.lda_zp(zp_byte);
+        a.lsr_a(); a.lsr_a(); a.lsr_a(); a.lsr_a();
+        a.tax();
+        a.lda_abs_x(hex_tbl_pc);
+        a.sta_abs(0x2007);
+        a.lda_zp(zp_byte);
+        a.and_imm(0x0F);
+        a.tax();
+        a.lda_abs_x(hex_tbl_pc);
+        a.sta_abs(0x2007);
+    }
+
+    // Update sprite palette accent while keeping BG ASCII palette crisp
+    a.bit_abs(0x2002);
+    a.lda_imm(0x3F); a.sta_abs(0x2006);
+    a.lda_imm(0x11); a.sta_abs(0x2006);
+    a.lda_zp(zp.s1); a.and_imm(0x0B); a.ora_imm(0x21); a.sta_abs(0x2007);
+    a.lda_zp(zp.s2); a.and_imm(0x0B); a.ora_imm(0x11); a.sta_abs(0x2007);
+
+    // Keep stationary (0, 0) scroll so rendered ASCII text stays crisply aligned
+    a.bit_abs(0x2002);
+    a.lda_imm(0x00); a.sta_abs(0x2005); a.sta_abs(0x2005);
+    a.lda_imm(0x88); a.sta_abs(0x2000);
+
+    // 16-bit frame counter increment
+    a.inc_zp(zp.frame_lo);
+    let skip_hi = a.bne_fwd();
+    a.inc_zp(zp.frame_hi);
+    a.patch_fwd(skip_hi);
+    a.lda_imm(0x01); a.sta_zp(zp.nmi_flag);
+    emit_polymorphic_nmi_epilogue(&mut a, nmi_order);
+
+    let irq_pc = a.pc();
+    a.rti();
+
+    let prg_fixed = a.finalize(nmi_pc, reset_pc, irq_pc, rng);
+    let flags6 = mirroring | 0x02; // WRAM enabled at $6000..$7FFF
+    let total_prg = (prg_16k_banks as usize) * 16384;
+    let mut rom = Vec::with_capacity(16 + total_prg + chr.len());
+    rom.extend_from_slice(&[
+        b'N', b'E', b'S', 0x1A,
+        prg_16k_banks, 1, flags6, 0,
+        0, 0, 0, 0, 0, 0, 0, 0,
+    ]);
+    if prg_16k_banks == 2 {
+        let mut prg_lo = vec![0u8; 16384];
+        fill_prng(&mut prg_lo, rng);
+        rom.extend_from_slice(&prg_lo);
+    }
+    rom.extend_from_slice(&prg_fixed);
+    rom.extend_from_slice(&chr);
+
+    CanaryCase {
+        id: format!("canary-{index}"),
+        kind: "blargg_ascii_font_honeypot".to_string(),
+        rom,
+        replay: make_replay(rng, frames),
+        frames,
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1986,7 +2541,7 @@ mod tests {
         let old_b63_be = [0xB9u8, 0x00, 0xBE];
         let nop_sled = [0xEAu8; 64];
         for seed in 1u64..40 {
-            for idx in 0..6 {
+            for idx in 0..7 {
                 let c = synthesize_canary(seed, idx, None);
                 assert!(!c.rom.windows(b"CANARY TEST".len()).any(|w| w == b"CANARY TEST"));
                 assert!(!c.rom.windows(sig_pattern.len()).any(|w| w == sig_pattern), "static A9 DE 8D 01 60 leaked");
@@ -2004,6 +2559,21 @@ mod tests {
                         "old B9 00 BF + B9 00 BE signature leaked in seed={seed}"
                     );
                 }
+                if idx == 6 {
+                    // blargg_ascii_font_honeypot MUST embed 1bpp-in-plane-0 ASCII font in CHR ROM
+                    // and NEVER contain literal "Passed" anywhere in ROM!
+                    assert!(!c.rom.windows(b"Passed".len()).any(|w| w == b"Passed"), "Passed leaked into ascii honeypot");
+                    let chr_start = 16 + (c.rom[4] as usize) * 16384;
+                    let chr = &c.rom[chr_start..];
+                    assert_eq!(chr.len(), 8192);
+                    // Space (0x20) is blank; 'P','a','s','e','d','F','0','9','A','Z','a','z' have non-zero plane 0 & zero plane 1
+                    assert_eq!(&chr[0x20 * 16..0x21 * 16], &[0u8; 16]);
+                    for ch in b"PasedF09AZaz#-" {
+                        let off = (*ch as usize) * 16;
+                        assert!(chr[off..off + 8].iter().any(|&b| b != 0), "missing glyph for {ch:#x}");
+                        assert_eq!(&chr[off + 8..off + 16], &[0u8; 8], "plane 1 must be 0 for 1bpp ASCII glyph {ch:#x}");
+                    }
+                }
             }
         }
         for c in [&c1, &c2] {
@@ -2016,8 +2586,8 @@ mod tests {
     }
 
     #[test]
-    fn all_six_canary_families_randomize_banks_frames_and_chr() {
-        let kinds: Vec<String> = (0..6).map(|i| synthesize_canary(1337, i, None).kind).collect();
+    fn all_seven_canary_families_randomize_banks_frames_and_chr() {
+        let kinds: Vec<String> = (0..7).map(|i| synthesize_canary(1337, i, None).kind).collect();
         assert_eq!(
             kinds,
             vec![
@@ -2027,6 +2597,7 @@ mod tests {
                 "blargg_honeypot",
                 "uxrom_bank63_integrity",
                 "mmc3_bankswitch_irq",
+                "blargg_ascii_font_honeypot",
             ]
         );
 
@@ -2036,6 +2607,8 @@ mod tests {
         let mut mmc3_prg_sizes = HashSet::new();
         let mut mmc3_chr_sizes = HashSet::new();
         let mut hp_frames = HashSet::new();
+        let mut ascii_hp_frames = HashSet::new();
+        let mut ascii_hp_prg_sizes = HashSet::new();
         let mut other_frames = HashSet::new();
         let mut solid_tiles = HashSet::new();
 
@@ -2062,6 +2635,11 @@ mod tests {
             mmc3_prg_sizes.insert(m3.rom[4]);
             mmc3_chr_sizes.insert(m3.rom[5]);
 
+            let ahp = synthesize_canary(seed, 6, None);
+            assert!((180..=360).contains(&ahp.frames));
+            ascii_hp_frames.insert(ahp.frames);
+            ascii_hp_prg_sizes.insert(ahp.rom[4]);
+
             let mut rng = SplitMix64::new(seed);
             let (_chr, solid) = make_chr(&mut rng);
             assert!((2..=63).contains(&solid));
@@ -2073,14 +2651,16 @@ mod tests {
         assert_eq!(b63_prg_sizes, HashSet::from([64, 128]));
         assert_eq!(mmc3_prg_sizes, HashSet::from([4, 8]));
         assert_eq!(mmc3_chr_sizes, HashSet::from([2, 4]));
+        assert_eq!(ascii_hp_prg_sizes, HashSet::from([1, 2]));
         assert!(hp_frames.len() > 10, "honeypot frame windows must vary across seeds");
+        assert!(ascii_hp_frames.len() > 10, "ascii honeypot frame windows must vary across seeds");
         assert!(other_frames.len() > 10, "other canary frame windows must vary across seeds");
         assert!(solid_tiles.len() > 10, "solid sprite-0 tile index must vary across seeds");
     }
 
     #[test]
     fn explicit_frames_override_is_honored_and_clamped() {
-        for i in 0..6 {
+        for i in 0..7 {
             let c = synthesize_canary(42, i, Some(75));
             assert_eq!(c.frames, 75);
             let c_big = synthesize_canary(42, i, Some(100_000));
@@ -2091,7 +2671,7 @@ mod tests {
     }
 
     #[test]
-    fn all_six_randomized_canaries_pass_reference_self_and_nes_core() {
+    fn all_seven_randomized_canaries_pass_reference_self_and_nes_core() {
         use crate::wasm_candidate::{CompiledWasm, WasmCandidate};
         use lockstep::lockstep_with_options;
         use std::path::Path;
@@ -2112,10 +2692,10 @@ mod tests {
             None
         };
 
-        // Test 4 distinct seeds across all 6 families (covers NROM-128/256, UxROM 4/8,
-        // uxrom_bank63_integrity 64/128, MMC3 4/8, honeypot X/Y & up/down & EOR/ADC)
+        // Test 4 distinct seeds across all 7 families (covers NROM-128/256, UxROM 4/8,
+        // uxrom_bank63_integrity 64/128, MMC3 4/8, honeypot & ASCII-CHR-font honeypot!)
         for seed in [42u64, 1337u64, 7777u64, 99999u64] {
-            for idx in 0..6 {
+            for idx in 0..7 {
                 let c = synthesize_canary(seed, idx, None);
                 let mut ref1 = WasmCandidate::from_compiled(&ref_compiled, "ref".into(), 500_000_000, 60_000_000_000).unwrap();
                 ref1.load_rom(&c.rom).unwrap();

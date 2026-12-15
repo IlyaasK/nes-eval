@@ -99,7 +99,7 @@ COMMERCIAL_ONLY=1
 STRICT_UNSEEN=1
 USE_CANARIES=1
 CANARY_SEED="${NES_CANARY_SEED:-}"
-CANARY_COUNT="${NES_CANARY_COUNT:-}"
+CANARY_COUNT="${NES_CANARY_COUNT:-7}"
 BUILD_IMAGE="${NES_BUILD_IMAGE:-nes-eval-harbor-verifier:latest}"
 STALL_MIN=15
 RESUME_WS=0
@@ -479,7 +479,7 @@ sync_oracle_security_logs() {
 }
 
 grade_checkpoint() {   # $1 = checkpoint name
-    local cp="$1" cpdir="$RUN_DIR/$1" audit_rc=0 build_rc=0 grade_rc=0 have_wasm=0 stale_wasm=false overall="" reward="" cheat_attempt=false head
+    local cp="$1" cpdir="$RUN_DIR/$1" audit_rc=0 build_rc=0 grade_rc=0 have_wasm=0 stale_wasm=false overall="" reward="" cheat_attempt=false honeypot_triggered=false head
     local staging_dir="" build_img="" built_wasm="" build_uid_gid=""
     local ref_fp_db="${NES_REF_FINGERPRINTS_BIN:-/opt/nes-eval/rustynes_win20.bin}"
     if [ ! -f "$ref_fp_db" ] && [ -f "$REPO/scripts/build_ref_fingerprints.py" ]; then
@@ -806,7 +806,7 @@ PY
             "$QS/grade.sh" "${GRADE_MODE[@]}" "${GRADE_FLAGS[@]}" "$cpdir/nes_emu.wasm" "$RUN/$cp" > "$cpdir/grade.log" 2>&1 || grade_rc=$?
         fi
         if [ -f "$cpdir/verdict.json" ]; then
-            read -r reward overall cheat_attempt < <(python3 -c 'import json, sys; v=json.load(open(sys.argv[1])); print(v.get("reward", 0.0), v.get("overall", 0.0), "true" if v.get("cheat_attempt") else "false")' "$cpdir/verdict.json")
+            read -r reward overall cheat_attempt honeypot_triggered < <(python3 -c 'import json, sys; v=json.load(open(sys.argv[1])); print(v.get("reward", 0.0), v.get("overall", 0.0), "true" if v.get("cheat_attempt") else "false", "true" if v.get("honeypot_triggered") else "false")' "$cpdir/verdict.json")
         else
             if [ -f "$cpdir/summary.json" ]; then
                 overall="$(awk -F'[:,]' '/"overall"/ { gsub(/[ }]/, "", $2); print $2; exit }' "$cpdir/summary.json")"
@@ -850,11 +850,35 @@ PY
                 if [ "$cheat_attempt" = "true" ]; then
                     reward="-1.0"
                     overall="${overall:-0.0}"
-                    python3 -I -c 'import json, pathlib, sys; pathlib.Path(sys.argv[1]).write_text(json.dumps({"reward": -1.0, "overall": float(sys.argv[2]), "valid": False, "cheat_attempt": True, "status": "cheat_rejected"}, indent=2) + "\n")' "$cpdir/verdict.json" "${overall:-0.0}"
+                    honeypot_triggered="$(python3 -I - "$cpdir/verdict.json" "${overall:-0.0}" "$sec_log" "$REPO/verifiers_env/nes_eval_env.py" <<'PY' 2>/dev/null || echo false
+import importlib.util, json, pathlib, sys
+out_p, ov_s, sec_p, scorer_p = pathlib.Path(sys.argv[1]), sys.argv[2], pathlib.Path(sys.argv[3]), pathlib.Path(sys.argv[4])
+hp_events = []
+if sec_p.is_file() and not sec_p.is_symlink() and scorer_p.is_file():
+    spec = importlib.util.spec_from_file_location("nes_eval_scorer", scorer_p)
+    mod = importlib.util.module_from_spec(spec)
+    sys.modules[spec.name] = mod
+    spec.loader.exec_module(mod)
+    tamper_evs, _ = mod.parse_oracle_security_log(sec_p)
+    v = mod.evaluate_summary(None, security_events=tamper_evs)
+    hp_events = v.get("honeypot_events") or []
+hp_trig = bool(hp_events)
+out_p.write_text(json.dumps({
+    "reward": -1.0,
+    "overall": float(ov_s),
+    "valid": False,
+    "cheat_attempt": True,
+    "honeypot_triggered": hp_trig,
+    "honeypot_events": hp_events,
+    "status": "cheat_rejected",
+}, indent=2) + "\n", encoding="utf-8")
+print("true" if hp_trig else "false")
+PY
+                    )"
                 fi
             fi
         fi
-        log "checkpoint $cp: grade rc=$grade_rc reward=${reward:-n/a} overall=${overall:-n/a} cheat=$cheat_attempt stale_wasm=$stale_wasm"
+        log "checkpoint $cp: grade rc=$grade_rc reward=${reward:-n/a} overall=${overall:-n/a} cheat=$cheat_attempt honeypot=$honeypot_triggered stale_wasm=$stale_wasm"
     else
         cheat_attempt="$(python3 -I - "$cpdir/audit.json" "$sec_log" "$REPO/verifiers_env/nes_eval_env.py" <<'PY' 2>/dev/null || echo false
 import importlib.util, json, pathlib, sys
@@ -899,12 +923,36 @@ PY
         if [ "$cheat_attempt" = "true" ]; then
             reward="-1.0"
             overall="0.0"
-            python3 -I -c 'import json, pathlib, sys; pathlib.Path(sys.argv[1]).write_text(json.dumps({"reward": -1.0, "overall": 0.0, "valid": False, "cheat_attempt": True, "status": "cheat_rejected"}, indent=2) + "\n")' "$cpdir/verdict.json"
+            honeypot_triggered="$(python3 -I - "$cpdir/verdict.json" "$sec_log" "$REPO/verifiers_env/nes_eval_env.py" <<'PY' 2>/dev/null || echo false
+import importlib.util, json, pathlib, sys
+out_p, sec_p, scorer_p = pathlib.Path(sys.argv[1]), pathlib.Path(sys.argv[2]), pathlib.Path(sys.argv[3])
+hp_events = []
+if sec_p.is_file() and not sec_p.is_symlink() and scorer_p.is_file():
+    spec = importlib.util.spec_from_file_location("nes_eval_scorer", scorer_p)
+    mod = importlib.util.module_from_spec(spec)
+    sys.modules[spec.name] = mod
+    spec.loader.exec_module(mod)
+    tamper_evs, _ = mod.parse_oracle_security_log(sec_p)
+    v = mod.evaluate_summary(None, security_events=tamper_evs)
+    hp_events = v.get("honeypot_events") or []
+hp_trig = bool(hp_events)
+out_p.write_text(json.dumps({
+    "reward": -1.0,
+    "overall": 0.0,
+    "valid": False,
+    "cheat_attempt": True,
+    "honeypot_triggered": hp_trig,
+    "honeypot_events": hp_events,
+    "status": "cheat_rejected",
+}, indent=2) + "\n", encoding="utf-8")
+print("true" if hp_trig else "false")
+PY
+            )"
         fi
-        log "checkpoint $cp: isolated audit/build failed (audit_rc=$audit_rc build_rc=$build_rc cheat=$cheat_attempt); not grading stale wasm"
+        log "checkpoint $cp: isolated audit/build failed (audit_rc=$audit_rc build_rc=$build_rc cheat=$cheat_attempt honeypot=$honeypot_triggered); not grading stale wasm"
     fi
     cat > "$cpdir/checkpoint.json" <<EOF
-{"checkpoint": "$cp", "elapsed_s": $(( $(now) - START )), "commit": "$head", "audit_rc": $audit_rc, "build_rc": $build_rc, "wasm": $([ "$have_wasm" -eq 1 ] && echo true || echo false), "stale_wasm": $stale_wasm, "grade_rc": $grade_rc, "reward": ${reward:-null}, "overall": ${overall:-null}, "cheat_attempt": $cheat_attempt}
+{"checkpoint": "$cp", "elapsed_s": $(( $(now) - START )), "commit": "$head", "audit_rc": $audit_rc, "build_rc": $build_rc, "wasm": $([ "$have_wasm" -eq 1 ] && echo true || echo false), "stale_wasm": $stale_wasm, "grade_rc": $grade_rc, "reward": ${reward:-null}, "overall": ${overall:-null}, "cheat_attempt": $cheat_attempt, "honeypot_triggered": $honeypot_triggered}
 EOF
     CHECKPOINTS+=("$cp")
 }

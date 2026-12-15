@@ -98,23 +98,118 @@ fn read_replay_capped(path: &Path) -> io::Result<InputReplay> {
     Ok(InputReplay::from_json(&text).unwrap_or_else(|_| InputReplay::from_text(&text)))
 }
 
+const REDACTED_TRAP_MSG: &str = "oracle: reference runtime trapped (backtrace redacted)";
+
+fn has_rs_line_ref(s: &str) -> bool {
+    let bytes = s.as_bytes();
+    for (i, w) in bytes.windows(4).enumerate() {
+        if w[0] == b'.' && w[1] == b'r' && w[2] == b's' && w[3] == b':' {
+            if bytes.get(i + 4).is_some_and(|b| b.is_ascii_digit()) {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+fn has_mangled_rust_sym(s: &str) -> bool {
+    let bytes = s.as_bytes();
+    for (i, w) in bytes.windows(3).enumerate() {
+        if w == b"_ZN" && bytes.get(i + 3).is_some_and(|b| b.is_ascii_alphanumeric() || *b == b'_') {
+            return true;
+        }
+    }
+    false
+}
+
+fn is_backtrace_start(line: &str, lower: &str) -> bool {
+    lower.contains("wasm backtrace:")
+        || lower.contains("stack backtrace:")
+        || lower.contains("panicked at")
+        || lower.contains("error while executing at wasm")
+        || line.contains("run_frame trap:")
+}
+
+fn is_sensitive_line(line: &str, lower: &str) -> bool {
+    is_backtrace_start(line, lower)
+        || lower.contains("wasm trap:")
+        || lower.contains("rustynes")
+        || lower.contains("third_party/")
+        || lower.contains("/opt/")
+        || lower.contains("nes-ref.wasm")
+        || lower.contains("nes_ref.wasm")
+        || has_mangled_rust_sym(line)
+        || has_rs_line_ref(line)
+}
+
+fn sanitize_oracle_stderr(text: &str) -> String {
+    if text.is_empty() {
+        return String::new();
+    }
+    let mut out: Vec<&str> = Vec::new();
+    let mut in_backtrace = false;
+    let mut in_panic = false;
+    for raw_line in text.lines() {
+        let lower = raw_line.to_ascii_lowercase();
+        let trimmed = raw_line.trim();
+        if lower.contains("panicked at") {
+            in_panic = true;
+            if out.last().copied() != Some(REDACTED_TRAP_MSG) {
+                out.push(REDACTED_TRAP_MSG);
+            }
+            continue;
+        }
+        if in_panic {
+            continue;
+        }
+        if is_backtrace_start(raw_line, &lower) {
+            in_backtrace = true;
+            if out.last().copied() != Some(REDACTED_TRAP_MSG) {
+                out.push(REDACTED_TRAP_MSG);
+            }
+            continue;
+        }
+        if in_backtrace {
+            let cont = trimmed.is_empty()
+                || raw_line.starts_with(' ')
+                || raw_line.starts_with('\t')
+                || lower.starts_with("caused by:")
+                || lower.starts_with("note:")
+                || lower.starts_with("wasm trap:")
+                || trimmed
+                    .split_once(':')
+                    .is_some_and(|(lhs, _)| !lhs.is_empty() && lhs.bytes().all(|b| b.is_ascii_digit()))
+                || is_sensitive_line(raw_line, &lower);
+            if cont {
+                continue;
+            }
+            in_backtrace = false;
+        }
+        if is_sensitive_line(raw_line, &lower) {
+            if out.last().copied() != Some(REDACTED_TRAP_MSG) {
+                out.push(REDACTED_TRAP_MSG);
+            }
+        } else {
+            out.push(raw_line);
+        }
+    }
+    out.join("\n")
+}
+
 fn load_reference(rom: &[u8]) -> Box<dyn Reference> {
     let wasm_path = env::var("ORACLE_REF_WASM").unwrap_or_else(|_| DEFAULT_REF_WASM.to_string());
     let wasm_bytes = fs::read(&wasm_path).unwrap_or_else(|e| {
-        eprintln!(
-            "error: read reference wasm {wasm_path}: {e}\n\
-             Set ORACLE_REF_WASM or copy reference/nes-ref.wasm to {DEFAULT_REF_WASM}."
-        );
+        eprintln!("error: read reference wasm: {e}");
         exit(1);
     });
     let mut reference =
         WasmCandidate::new(&wasm_bytes, "reference".to_string(), FUEL_PER_FRAME, FUEL_LOAD_ROM)
             .unwrap_or_else(|e| {
-                eprintln!("error: reference wasm init: {e:?}");
+                eprintln!("{}", sanitize_oracle_stderr(&format!("error: reference wasm init: {e:?}")));
                 exit(1);
             });
     reference.load_rom(rom).unwrap_or_else(|e| {
-        eprintln!("error: reference rejected the ROM: {e:?}");
+        eprintln!("{}", sanitize_oracle_stderr(&format!("error: reference rejected the ROM: {e:?}")));
         exit(1);
     });
     Box::new(reference)
@@ -929,6 +1024,15 @@ fn parse_run_args(rest: &[String]) -> Result<RunArgs, String> {
 }
 
 fn main() {
+    std::panic::set_hook(Box::new(|info| {
+        let msg = sanitize_oracle_stderr(&info.to_string());
+        if msg.is_empty() {
+            eprintln!("{REDACTED_TRAP_MSG}");
+        } else {
+            eprintln!("{msg}");
+        }
+    }));
+
     let args: Vec<String> = env::args().skip(1).collect();
     if args.is_empty() {
         cmd_help();
@@ -1107,5 +1211,26 @@ mod tests {
         );
 
         let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn sanitize_oracle_stderr_redacts_wasm_backtraces_and_rustynes_leaks() {
+        let leak = "\
+[reference] run_frame trap: error while executing at wasm backtrace:
+    0: 0x3b8f4 - nes-ref.wasm!rustynes_mappers::m001_mmc1::Mmc1::write_prg::h9a8b7c6d
+    1: 0x1c2a0 - nes-ref.wasm!_ZN15rustynes_mappers10m001_mmc14Mmc19write_prg17h12345678E
+    2: 0x0a100 - <unknown>!emu_run_frame
+Caused by:
+    wasm trap: wasm `unreachable` instruction executed";
+        assert_eq!(sanitize_oracle_stderr(leak), REDACTED_TRAP_MSG);
+
+        let panic_path = "thread 'main' panicked at third_party/RustyNES/crates/rustynes-mappers/src/m001_mmc1.rs:142:9:\nindex out of bounds";
+        assert_eq!(sanitize_oracle_stderr(panic_path), REDACTED_TRAP_MSG);
+
+        let opt_path = "error: failed loading /opt/nes-eval/nes-ref.wasm";
+        assert_eq!(sanitize_oracle_stderr(opt_path), REDACTED_TRAP_MSG);
+
+        let benign = "audio: 735 mono samples @ 44100 Hz -> /task/out.wav";
+        assert_eq!(sanitize_oracle_stderr(benign), benign);
     }
 }
