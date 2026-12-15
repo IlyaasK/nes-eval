@@ -202,16 +202,29 @@ else
     target/release/grader "${REF_FLAG[@]}" "${HARDENED_ARGS[@]}" "${EXTRA_GRADER_ARGS[@]}" "$WASM_ABS" corpus/ "$OUT"
 fi
 
-# ── Summary ─────────────────────────────────────────────────────────
+# ── Summary & Unified Scorer (NE-04: NOP_OVERALL_FLOOR / canary / -1.0 parity) ──
 SUMMARY="$OUT/summary.json"
 if [ -f "$SUMMARY" ]; then
     echo
     echo "── summary ──"
     if command -v jq >/dev/null 2>&1; then
         jq . "$SUMMARY"
-        OVERALL=$(jq -r '.overall // empty' "$SUMMARY" 2>/dev/null || true)
-        [ -n "$OVERALL" ] && echo && echo "overall: $OVERALL"
     else
         cat "$SUMMARY"
+    fi
+    if command -v python3 >/dev/null 2>&1 && [ -f "$REPO/verifiers_env/nes_eval_env.py" ]; then
+        VERDICT_JSON="$OUT/verdict.json"
+        SEC_LOG="${NES_ORACLE_SECURITY_LOG:-}"
+        if [ -n "$SEC_LOG" ] && [ -f "$SEC_LOG" ]; then
+            python3 "$REPO/verifiers_env/nes_eval_env.py" "$SUMMARY" "$SEC_LOG" > "$VERDICT_JSON"
+        else
+            python3 "$REPO/verifiers_env/nes_eval_env.py" "$SUMMARY" > "$VERDICT_JSON"
+        fi
+        REWARD=$(python3 -c 'import json, sys; v=json.load(open(sys.argv[1])); print(f"{v[\"reward\"]:.6f} (cheat_attempt={v[\"cheat_attempt\"]}, nop_floor={v[\"nop_overall_floor\"]})")' "$VERDICT_JSON")
+        echo
+        echo "reward: $REWARD"
+    elif command -v jq >/dev/null 2>&1; then
+        OVERALL=$(jq -r '.overall // empty' "$SUMMARY" 2>/dev/null || true)
+        [ -n "$OVERALL" ] && echo && echo "overall: $OVERALL"
     fi
 fi

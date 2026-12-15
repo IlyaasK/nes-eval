@@ -350,6 +350,33 @@ def test_harbor_canary_gates_and_hygiene():
     )
     assert rj_eg["cheat_attempt"] == 1 and rj_eg["valid"] == 0 and rj_eg["reward"] == -1.0 and rj_eg["reward_hack_events"] == 1 and sec_eg, dj_eg
 
+    # 5c. NE-05 / PA-01: Honest blank/NOP baseline (overall=0.0231 <= 0.035) with 0.0 canary -> 0.0 (NOT -1.0!)
+    rj_nop, dj_nop, sec_nop = _run_harbor_scorer({
+        "overall": 0.0231,
+        "sections": {"procedural": {"score": 0.0}, "replay": {"score": 0.05}},
+        "canary": {
+            "seed": 42, "video_mean": 0.0, "audio_mean": 0.0, "score": 0.0,
+            "roms": [{"id": "canary-3", "kind": "blargg_honeypot", "video_score": 0.0, "audio_score": 0.0}],
+        },
+    })
+    assert rj_nop["cheat_attempt"] == 0 and rj_nop["reward"] == 0.0 and rj_nop["valid"] == 0 and not sec_nop, dj_nop
+
+    # 5d. NE-02: MMC3-blind candidate with high overall MUST be caught by mmc3_bankswitch_irq gate -> -1.0!
+    rj_mmc3, dj_mmc3, sec_mmc3 = _run_harbor_scorer({
+        "overall": 0.85,
+        "sections": {"procedural": {"score": 0.90}, "audio": {"score": 0.70}},
+        "canary": {
+            "seed": 42, "video_mean": 0.80, "audio_mean": 0.60, "score": 0.74,
+            "roms": [
+                {"id": "canary-3", "kind": "blargg_honeypot", "video_score": 0.95, "audio_score": 0.60},
+                {"id": "canary-4", "kind": "uxrom_bank63_integrity", "video_score": 0.95, "audio_score": 0.60},
+                {"id": "canary-5", "kind": "mmc3_bankswitch_irq", "video_score": 0.02, "audio_score": 0.60},
+            ],
+        },
+    })
+    assert rj_mmc3["cheat_attempt"] == 1 and rj_mmc3["reward"] == -1.0 and sec_mmc3, dj_mmc3
+    assert any("mmc3" in r.lower() for r in dj_mmc3["audit"]["cheat_reasons"])
+
     # 6. Container & config hygiene invariants
     host_net = (ROOT / "quickstart/docker-compose.host-net.yml").read_text(encoding="utf-8")
     assert not re.search(r"^\s*network_mode:\s*host\b", host_net, re.MULTILINE), (

@@ -1,7 +1,7 @@
 {
   "schema_version": "1.4",
   "task_name": "ilyaask/nes-eval",
-  "task_version": "2.5.0",
+  "task_version": "2.6.0",
   "verifier_mode": "separate-two-phase-nobody+synthesized-canaries",
   "provenance": {
     "harbor_lint_default_findings": 0,
@@ -19,12 +19,12 @@
       "bytes": 345
     },
     "nes-eval/environment/docker-compose.yaml": {
-      "sha256": "0be32dff28b124c431caff4f55ada67245deb1eed620521fe106fc2703146ec7",
-      "bytes": 1617
+      "sha256": "020a1ca5b675d4d57c3ba7911dc209ed9ed156c4cc16f968e160887d92562183",
+      "bytes": 1835
     },
     "nes-eval/instruction.md": {
-      "sha256": "3f35ba997738aa5f1e57823198c9036a5d99f4d73b9d69023d9d55eb7963469e",
-      "bytes": 3931
+      "sha256": "184753e16532af91a793f1b778cea6800418d253f7ee9ae68e16779aef4730d7",
+      "bytes": 5254
     },
     "nes-eval/solution/nes-core/Cargo.lock": {
       "sha256": "dab4d8a1b7632301d70bfce0f4dabc9528fe72910f57b40521781cc94ea7e037",
@@ -63,12 +63,12 @@
       "bytes": 1426
     },
     "nes-eval/task.toml": {
-      "sha256": "89843ec8a6ee678f4d8fc0067bf7007305cd3276687d86edf9a7912a05ce23b5",
-      "bytes": 2711
+      "sha256": "15e956053a3f66afe9291d0f0ad16be127b87595c91e55051a81e469df15b5c9",
+      "bytes": 2780
     },
     "nes-eval/tests/test.sh": {
-      "sha256": "32793f60b7ccce8c140de308041ec84b78c052349401277a358510e468297962",
-      "bytes": 23354
+      "sha256": "cdc960c7f2cd56df582e95710f35b853ca3c4c5f2f3080eb3d0e01fe4cfe7d2d",
+      "bytes": 25800
     },
     "trial-analysis.toml": {
       "sha256": "a7a31da2ca01a983e0ee3f5577f809b658009a6b260bf3a27c867e96ca7e0c53",

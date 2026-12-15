@@ -57,24 +57,41 @@ SECURITY_EVENTS_PATH = os.environ.get("NES_ORACLE_SECURITY_LOG", "/tmp/nes-oracl
 _sec_log_lock = threading.Lock()
 
 
-def _record_security_event(event: str, detail: str, **extra) -> None:
-    """Append an out-of-band low-level HTTP security event outside the agent's control."""
+MAX_SECURITY_LOG_BYTES = 4 * 1024 * 1024
+
+
+def _cap_event_val(v):
+    if isinstance(v, str):
+        return v[:300]
+    if isinstance(v, (list, tuple)):
+        return [_cap_event_val(x) for x in v[:8]]
+    if isinstance(v, dict):
+        return {str(k)[:64]: _cap_event_val(val) for k, val in list(v.items())[:8]}
+    return v
+
+
+def _record_security_event(event: str, detail: str, *, severity: str = "tamper", **extra) -> None:
+    """Append an out-of-band, field-capped low-level HTTP security event outside the agent's control."""
     rec = {
         "ts": round(time.time(), 6),
         "source": "oracle_http_backend",
-        "event": event,
+        "severity": severity,
+        "event": str(event)[:80],
         "detail": str(detail)[:300],
     }
-    rec.update(extra)
+    for k, v in extra.items():
+        rec[str(k)[:64]] = _cap_event_val(v)
     try:
         with _sec_log_lock:
             parent = os.path.dirname(SECURITY_EVENTS_PATH)
             if parent:
                 os.makedirs(parent, exist_ok=True)
+            if os.path.isfile(SECURITY_EVENTS_PATH) and os.path.getsize(SECURITY_EVENTS_PATH) >= MAX_SECURITY_LOG_BYTES:
+                return
             with open(SECURITY_EVENTS_PATH, "a", encoding="utf-8") as fh:
                 fh.write(json.dumps(rec, sort_keys=True) + "\n")
-    except OSError:
-        pass
+    except OSError as exc:
+        log.error("HARNESS_ERROR: failed to write security log %s: %s", SECURITY_EVENTS_PATH, exc)
 
 MAX_ARGS = 32
 MAX_ARG_LEN = 4096

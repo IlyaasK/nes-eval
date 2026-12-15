@@ -21,7 +21,9 @@ GBA Eval's mainly in the target (NES), the oracle's framebuffer format
 The first grade builds the `nes-eval-grader` image (a few minutes) and, if
 `corpus/reference-cache/` is empty, the reference cache (about 30 s).
 Output lands in `./results/baseline/`: per-testcase JSON, PNG screenshots,
-WAVs, and `summary.json` with the overall score.
+WAVs, `summary.json`, and `verdict.json` (unified NOP/canary/`-1.0` reward verdict).
+
+> **Private Held-Out ROM Overlay:** Public repository clones omit the 26 held-out ROM files under `corpus/roms/heldout/` by design. For full held-out grading (or building the Harbor verifier image with full coverage), overlay your private held-out ROM bundle into `corpus/roms/heldout/` (and `scripts/heldout-pass-screens.json`) before building the verifier image or running `grade.sh --strict-unseen`. Without the held-out overlay, `--strict-unseen` fails closed rather than silently dropping held-out coverage.
 
 ## Requirements
 

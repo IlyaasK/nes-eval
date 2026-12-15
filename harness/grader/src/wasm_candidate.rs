@@ -22,7 +22,7 @@ use lockstep::{Reference, NES_PIXELS};
 
 const MAX_ROM: usize = 8 * 1024 * 1024;
 /// Hard per-load fuel cap (5B fuel) preventing unbounded pre-emulation inside `emu_load_rom`.
-/// All fuel actually spent in `emu_load_rom` is also accounted into `total_fuel()`.
+/// All fuel actually spent in instantiation, `emu_init`, and `emu_load_rom` is also accounted into `total_fuel()`.
 const MAX_LOAD_ROM_FUEL: u64 = 5_000_000_000;
 /// Hard per-instance linear-memory cap (256 MiB) preventing `memory.grow` OOM DoS.
 const MAX_LINEAR_MEMORY_BYTES: usize = 256 * 1024 * 1024;
@@ -140,6 +140,7 @@ pub struct WasmCandidate {
     fuel_per_frame: u64,
     fuel_load_rom: u64,
 
+    init_fuel: u64,
     load_rom_fuel: u64,
     run_frame_fuel: u64,
     run_frame_calls: u64,
@@ -155,15 +156,22 @@ impl WasmCandidate {
         self.run_frame_fuel
     }
 
+    /// Fuel used by instantiation, `_initialize`, `emu_init`, and pre-load ABI calls.
+    pub fn init_fuel(&self) -> u64 {
+        self.init_fuel
+    }
+
     /// Fuel used by `emu_load_rom` (and post-load `emu_framebuffer`) on the last `load_rom`.
     pub fn load_rom_fuel(&self) -> u64 {
         self.load_rom_fuel
     }
 
-    /// Total metered fuel (`run_frame_fuel + load_rom_fuel`) so computation shifted
-    /// into `emu_load_rom` is amortized into CPU efficiency scoring.
+    /// Total metered fuel (`run_frame_fuel + load_rom_fuel + init_fuel`) so computation shifted
+    /// into instantiation, `emu_init`, or `emu_load_rom` is amortized into CPU efficiency scoring.
     pub fn total_fuel(&self) -> u64 {
-        self.run_frame_fuel.saturating_add(self.load_rom_fuel)
+        self.run_frame_fuel
+            .saturating_add(self.load_rom_fuel)
+            .saturating_add(self.init_fuel)
     }
 
     /// Scored `emu_run_frame` calls since the last `load_rom` (excludes `emu_boot_frames`).
@@ -257,6 +265,7 @@ impl WasmCandidate {
             .build();
         let mut store = Store::new(&compiled.engine, limits);
         store.limiter(|s| s);
+        let mut init_fuel = 0u64;
         if consume_fuel {
             store.set_fuel(fuel_per_frame).context("initial fuel")?;
         } else {
@@ -267,6 +276,10 @@ impl WasmCandidate {
             .linker
             .instantiate(&mut store, &compiled.module)
             .context("instantiating — likely a start-function trap")?;
+        if consume_fuel {
+            let left = store.get_fuel().unwrap_or(0);
+            init_fuel = init_fuel.saturating_add(fuel_per_frame.saturating_sub(left));
+        }
 
         let memory = instance
             .get_memory(&mut store, "memory")
@@ -279,6 +292,10 @@ impl WasmCandidate {
                 store.set_epoch_deadline(EPOCH_DEADLINE_FRAME);
             }
             init_rt.call(&mut store, ()).context("_initialize trapped")?;
+            if consume_fuel {
+                let left = store.get_fuel().unwrap_or(0);
+                init_fuel = init_fuel.saturating_add(fuel_per_frame.saturating_sub(left));
+            }
         }
 
         let f_init = get_typed::<(), i32>(&instance, &mut store, "emu_init")?;
@@ -324,6 +341,10 @@ impl WasmCandidate {
         // inside `emu_load_rom()` (strict pointer & bounds validation happens
         // immediately after `emu_load_rom()` succeeds).
         let fb_ptr = f_framebuffer.call(&mut store, ()).map(|p| p as u32).unwrap_or(0);
+        if consume_fuel {
+            let left = store.get_fuel().unwrap_or(0);
+            init_fuel = init_fuel.saturating_add(fuel_load_rom.saturating_sub(left));
+        }
 
         Ok(Self {
             label,
@@ -344,6 +365,7 @@ impl WasmCandidate {
             fb_local: Box::new([0u32; NES_PIXELS]),
             fuel_per_frame,
             fuel_load_rom,
+            init_fuel,
             load_rom_fuel: 0,
             run_frame_fuel: 0,
             run_frame_calls: 0,
@@ -1020,7 +1042,8 @@ mod tests {
             c.run_frame_index_only();
         }
         assert_eq!(c.run_frame_calls(), 5, "only scored frames count toward run_frame_calls");
-        assert_eq!(c.total_fuel(), c.run_frame_fuel() + c.load_rom_fuel());
+        assert!(c.init_fuel() > 0, "emu_init/pre-load fuel must be metered");
+        assert_eq!(c.total_fuel(), c.run_frame_fuel() + c.load_rom_fuel() + c.init_fuel());
     }
 
     #[test]

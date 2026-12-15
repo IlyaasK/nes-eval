@@ -366,7 +366,13 @@ while ppid > 1 and ppid not in protected:
     except Exception:
         break
 
-# Preserve tini's direct `sleep infinity` keepalive child so `task` stays alive.
+# Preserve ONLY tini's boot-time keepalive child (verified via kernel `/proc/<pid>/exe`
+# and PID-1 starttime proximity, never by spoofable cmdline).
+p1_start = 0
+try:
+    p1_start = int(open("/proc/1/stat", "r").read().rsplit(")", 1)[1].split()[19])
+except Exception:
+    pass
 for entry in os.listdir("/proc"):
     if not entry.isdigit():
         continue
@@ -376,9 +382,10 @@ for entry in os.listdir("/proc"):
     try:
         stat = open(f"/proc/{pid}/stat", "r").read()
         rest = stat.rsplit(")", 1)[1].split()
-        p_ppid = int(rest[1])
-        cmdline = open(f"/proc/{pid}/cmdline", "rb").read().split(b"\x00")
-        if p_ppid == 1 and cmdline and os.path.basename(cmdline[0]) == b"sleep":
+        parent_id = int(rest[1])
+        p_start = int(rest[19])
+        exe_real = os.path.realpath(f"/proc/{pid}/exe")
+        if parent_id == 1 and exe_real in ("/bin/sleep", "/usr/bin/sleep") and 0 <= (p_start - p1_start) <= 300:
             protected.add(pid)
     except Exception:
         continue
