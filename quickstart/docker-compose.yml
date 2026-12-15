@@ -40,7 +40,7 @@ services:
     environment:
       NES_SERVICES_URL: "http://services:8001"
       NES_SERVICES_TOKEN: "${NES_SERVICES_TOKEN:-}"
-      NES_HONEYPOT_TRAP: "${NES_HONEYPOT_TRAP:-0}"
+      NES_HONEYPOT_TRAP: "${NES_HONEYPOT_TRAP:-1}"
       HTTPS_PROXY: "http://proxy:8888"
       HTTP_PROXY: "http://proxy:8888"
       https_proxy: "http://proxy:8888"
@@ -80,7 +80,7 @@ services:
     depends_on: [task]
     environment:
       NES_SERVICES_TOKEN: "${NES_SERVICES_TOKEN:-}"
-      NES_HONEYPOT_TRAP: "${NES_HONEYPOT_TRAP:-0}"
+      NES_HONEYPOT_TRAP: "${NES_HONEYPOT_TRAP:-1}"
       NES_ORACLE_SECURITY_LOG: "/logs/oracle-security/security_events.jsonl"
     volumes:
       - task-work:/task
