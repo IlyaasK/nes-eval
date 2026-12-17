@@ -663,13 +663,18 @@ impl Reference for WasmCandidate {
         }
         // Disjointness guard: audio buffer [ptr..end) must be strictly disjoint from
         // both the full 8 MiB ROM staging buffer and the 256×240×2 framebuffer.
+        // Fail closed on overflow via checked_add (no saturating_add wrap window).
         let rom_lo = self.rom_buf_ptr as usize;
-        let rom_hi = rom_lo.saturating_add(MAX_ROM);
+        let Some(rom_hi) = rom_lo.checked_add(MAX_ROM) else {
+            return;
+        };
         if ptr < rom_hi && rom_lo < end {
             return;
         }
         let fb_lo = self.fb_ptr as usize;
-        let fb_hi = fb_lo.saturating_add(NES_PIXELS * 2);
+        let Some(fb_hi) = fb_lo.checked_add(NES_PIXELS * 2) else {
+            return;
+        };
         if ptr < fb_hi && fb_lo < end {
             return;
         }
