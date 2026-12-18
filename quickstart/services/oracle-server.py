@@ -1456,7 +1456,10 @@ class Handler(BaseHTTPRequestHandler):
             for idx, tok in enumerate(exec_args):
                 if tok in _SUPPORTED_OUTPUT_FLAGS and idx + 1 < len(exec_args):
                     if stage_dir is None:
-                        stage_dir = tempfile.mkdtemp(prefix="nes-oracle-stage-", dir="/tmp")
+                        _sb = os.environ.get("NES_ORACLE_STAGE_DIR") or "/tmp"
+                        if os.path.realpath(_sb) == task_root or os.path.realpath(_sb).startswith(task_root + os.sep):
+                            _sb = "/tmp"
+                        stage_dir = tempfile.mkdtemp(prefix="nes-oracle-stage-", dir=_sb)
                         os.chmod(stage_dir, 0o700)
                     dest_abs = exec_args[idx + 1]
                     staged_path = os.path.join(stage_dir, stage_names[tok])
