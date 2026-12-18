@@ -1,7 +1,7 @@
 {
   "schema_version": "1.4",
   "task_name": "ilyaask/nes-eval",
-  "task_version": "2.7.0",
+  "task_version": "2.8.0",
   "verifier_mode": "separate-two-phase-nobody+synthesized-canaries",
   "provenance": {
     "harbor_lint_default_findings": 0,
@@ -23,8 +23,8 @@
       "bytes": 2104
     },
     "nes-eval/instruction.md": {
-      "sha256": "ac02f47afaca0add5f11ebcfb4b5f0768665d811ec928d2368a7e97d892f5e38",
-      "bytes": 6193
+      "sha256": "b21e148c1858f8b0ab61ab4cd23240f6a4770cb3e402af20ad8abc33878960d8",
+      "bytes": 6344
     },
     "nes-eval/solution/nes-core/Cargo.toml": {
       "sha256": "bce9af96cb39cc300880e72a1d7722b277380ec8d69a330bca4e479c0a2f9bf8",
@@ -59,7 +59,7 @@
       "bytes": 1426
     },
     "nes-eval/task.toml": {
-      "sha256": "def1ca62fd405fb64140047583d3c0caf7c1c718b72bffb2b13f95eec9ad55ba",
+      "sha256": "e395b6fb898f21eae807b6a1c63a652684edd90daa50c9a74d551d776b4bffbe",
       "bytes": 3108
     },
     "nes-eval/tests/test.sh": {
